@@ -62,12 +62,12 @@ def _rmtree_force(target: Path) -> None:
 
 def _has_session_markers(session_dir: Path) -> bool:
     """
-    Return True if `session_dir` contains at least one recognized session marker file
-    (`session.json`, `timeline.md`, `TASK.md`, `AGENTS.md`, or `.devcontainer/devcontainer.json`).
-    Orphaned directories containing only leftover `build/`, `install/`, or `log/` subdirectories
-    return False so they are not synthesized as phantom `[active]` sessions.
+    Return True if `session_dir` contains at least one recognized structural session marker
+    (`session.json`, `TASK.md`, `AGENTS.md`, or `.devcontainer/devcontainer.json`).
+    Orphaned directories containing only leftover `build/`, `install/`, `log/`, or stray
+    `timeline.md` files return False so they are not synthesized as phantom `[active]` sessions.
     """
-    for marker in ('session.json', 'timeline.md', 'TASK.md', 'AGENTS.md'):
+    for marker in ('session.json', 'TASK.md', 'AGENTS.md'):
         try:
             if (session_dir / marker).exists():
                 return True

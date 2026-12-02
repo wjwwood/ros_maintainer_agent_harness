@@ -2326,7 +2326,12 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
         except KeyError as e:
             return {'success': False, 'status': 'NOT_FOUND', 'error': str(e)}
 
-        timeline = TimelineLogger(req.session_id, workspace.sessions_dir / req.session_id, workspace.audit_log_path)
+        timeline = TimelineLogger(
+            req.session_id,
+            workspace.sessions_dir / req.session_id,
+            workspace.audit_log_path,
+            create_session_dir=False,
+        )
         timeline.log_action(
             action='respond_approval_request',
             target=ticket_id,
@@ -2577,7 +2582,12 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
 
         res = jenkins_mgr.cancel_job(target_url)
         if res.get('success') and sess_id:
-            timeline = TimelineLogger(sess_id, workspace.sessions_dir / sess_id, workspace.audit_log_path)
+            timeline = TimelineLogger(
+                sess_id,
+                workspace.sessions_dir / sess_id,
+                workspace.audit_log_path,
+                create_session_dir=False,
+            )
             timeline.log_action(
                 action='cancel_ci_run',
                 target=target_url,

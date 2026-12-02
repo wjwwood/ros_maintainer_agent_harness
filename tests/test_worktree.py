@@ -441,13 +441,20 @@ class TestSessionManager(unittest.TestCase):
             (orphan_dir / 'install' / 'rclcpp').mkdir(parents=True, exist_ok=True)
             (orphan_dir / 'log').mkdir(parents=True, exist_ok=True)
 
+            # Simulate a stray directory containing only timeline.md (no session.json/AGENTS.md/devcontainer)
+            stray_timeline_dir = layout.sessions_dir / 'pr-stray-timeline-1018'
+            stray_timeline_dir.mkdir(parents=True, exist_ok=True)
+            (stray_timeline_dir / 'timeline.md').write_text('# Session Timeline: pr-stray-timeline-1018\n')
+
             listed = mgr.list_sessions()
             self.assertEqual([s.session_id for s in listed], [valid.session_id])
 
-            # session_exists and prune_session can still target and clean up the orphaned directory
+            # session_exists and prune_session can still target and clean up orphaned directories
             self.assertTrue(mgr.session_exists('pr-orphan-3395'))
             self.assertTrue(mgr.prune_session('pr-orphan-3395', force=True))
             self.assertFalse(orphan_dir.exists())
+            self.assertTrue(mgr.prune_session('pr-stray-timeline-1018', force=True))
+            self.assertFalse(stray_timeline_dir.exists())
 
 
 if __name__ == '__main__':
