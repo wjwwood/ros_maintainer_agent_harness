@@ -68,6 +68,37 @@ class TestTimelineLogger(unittest.TestCase):
             self.assertEqual(record['reason'], 'Fixed cppcheck warning on lyrical')
             self.assertEqual(record['details']['commit_sha'], '1234567')
 
+    def test_timeline_create_session_dir_false_skips_missing_dir_but_writes_audit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pruned_session_dir = Path(temp_dir) / 'sessions' / 'pr-rosidl-1018'
+            audit_file = Path(temp_dir) / 'audit' / 'audit.jsonl'
+
+            logger = TimelineLogger(
+                session_id='pr-rosidl-1018',
+                session_dir=pruned_session_dir,
+                audit_log_path=audit_file,
+                create_session_dir=False,
+            )
+
+            logger.log_milestone('Jenkins CI Failed', 'Build #30122 failed with status UNSTABLE.')
+            logger.log_action(
+                action='jenkins_ci_completed',
+                target='http://ci.ros2.org/job/ci_windows/30122/',
+                reason='CI build #30122 unstable for ros2/rosidl#1018',
+                status='UNSTABLE',
+                details={'build_num': 30122},
+            )
+
+            self.assertFalse(pruned_session_dir.exists())
+            self.assertFalse(logger.timeline_path.exists())
+            self.assertTrue(audit_file.is_file())
+            lines = audit_file.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual(rec['session_id'], 'pr-rosidl-1018')
+            self.assertEqual(rec['action'], 'jenkins_ci_completed')
+            self.assertEqual(rec['status'], 'UNSTABLE')
+
 
 if __name__ == '__main__':
     unittest.main()

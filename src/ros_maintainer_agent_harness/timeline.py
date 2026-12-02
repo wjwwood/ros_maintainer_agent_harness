@@ -20,14 +20,32 @@ from typing import Any, Dict, Optional
 class TimelineLogger:
     """Manages session timeline.md and global audit.jsonl logging."""
 
-    def __init__(self, session_id: str, session_dir: Path, audit_log_path: Optional[Path] = None):
+    def __init__(
+        self,
+        session_id: str,
+        session_dir: Path,
+        audit_log_path: Optional[Path] = None,
+        create_session_dir: bool = True,
+    ):
         self.session_id = session_id
         self.session_dir = session_dir
         self.timeline_path = session_dir / 'timeline.md'
         self.audit_log_path = audit_log_path
+        self.create_session_dir = create_session_dir
+
+    def _can_write_timeline(self) -> bool:
+        """Return True if writing to timeline.md is allowed without resurrecting a pruned session."""
+        if self.create_session_dir:
+            return True
+        try:
+            return self.session_dir.is_dir()
+        except Exception:
+            return False
 
     def init_timeline(self, topic: Optional[str] = None) -> None:
         """Initialize the timeline.md file if not already present."""
+        if not self._can_write_timeline():
+            return
         if not self.timeline_path.exists():
             self.session_dir.mkdir(parents=True, exist_ok=True)
             header = f"# Session Timeline: {self.session_id}"
@@ -44,7 +62,6 @@ class TimelineLogger:
         """
         from .audit import redact_credentials
 
-        self.init_timeline()
         time_str = self._current_time_str()
         safe_msg = redact_credentials(message.strip())
 
@@ -54,8 +71,10 @@ class TimelineLogger:
         else:
             entry = f"- **[{time_str}]** **Status**: {safe_msg}\n"
 
-        with open(self.timeline_path, 'a', encoding='utf-8') as f:
-            f.write(entry)
+        if self._can_write_timeline():
+            self.init_timeline()
+            with open(self.timeline_path, 'a', encoding='utf-8') as f:
+                f.write(entry)
 
         return entry.strip()
 
@@ -76,7 +95,6 @@ class TimelineLogger:
         """
         from .audit import append_audit_record, redact_credentials, redact_sensitive_data
 
-        self.init_timeline()
         now = datetime.datetime.now(datetime.timezone.utc)
         iso_timestamp = now.isoformat()
         time_str = now.strftime('%H:%M:%S')
@@ -85,10 +103,12 @@ class TimelineLogger:
         safe_reason = redact_credentials(reason.strip())
         safe_details = redact_sensitive_data(details or {})
 
-        # 1. Append to timeline.md
-        timeline_entry = f"- **[{time_str}]** **Action ({action})**: `{safe_target}` [{status}] — *{safe_reason}*\n"
-        with open(self.timeline_path, 'a', encoding='utf-8') as f:
-            f.write(timeline_entry)
+        # 1. Append to timeline.md (skipping pruned sessions when create_session_dir=False)
+        if self._can_write_timeline():
+            self.init_timeline()
+            timeline_entry = f"- **[{time_str}]** **Action ({action})**: `{safe_target}` [{status}] — *{safe_reason}*\n"
+            with open(self.timeline_path, 'a', encoding='utf-8') as f:
+                f.write(timeline_entry)
 
         # 2. Append to audit.jsonl
         record = {

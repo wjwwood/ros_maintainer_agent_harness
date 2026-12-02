@@ -1041,6 +1041,76 @@ class TestCI(unittest.TestCase):
             self.assertIsNotNone(tracker.get_run('31201'))
             self.assertIsNotNone(tracker.get_run('29901'))
 
+    def test_ci_monitor_does_not_resurrect_pruned_session_on_status_refresh(self):
+        import json
+        from ros_maintainer_agent_harness.workspace import WorkspaceLayout
+        from ros_maintainer_agent_harness.worktree import SessionManager
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ws = WorkspaceLayout(Path(temp_dir) / 'ws')
+            ws.initialize()
+            tracker = CITracker(ws.ci_runs_path)
+            tracker.record_run(
+                pr_url='https://github.com/ros2/rosidl/pull/1018',
+                session_id='pr-rosidl-1018',
+                job_name='ci_windows',
+                build_num=30122,
+                job_url='http://ci.ros2.org/job/ci_windows/30122/',
+                status='RUNNING',
+            )
+
+            # Confirm the pruned session directory does not exist
+            pruned_dir = ws.sessions_dir / 'pr-rosidl-1018'
+            self.assertFalse(pruned_dir.exists())
+
+            mgr = JenkinsManager(ci_server='https://ci.ros2.org', tracker=tracker)
+            mock_build = {
+                'success': True,
+                'status': 'UNSTABLE',
+                'building': False,
+                'result': 'UNSTABLE',
+                'duration_seconds': 3600.0,
+                'artifacts': [],
+            }
+            mock_test = {
+                'success': True,
+                'total': 100,
+                'passed': 99,
+                'failed': 1,
+                'skipped': 0,
+                'failures': [{'name': 'test_flaky_win'}],
+            }
+
+            with patch.object(mgr, 'fetch_build_status', return_value=mock_build):
+                with patch.object(mgr, 'fetch_test_report', return_value=mock_test):
+                    with patch.object(mgr, 'fetch_console_excerpt', return_value='FAILED: test_flaky_win'):
+                        service = CIMonitorService(
+                            tracker=tracker,
+                            jenkins_mgr=mgr,
+                            sessions_dir=ws.sessions_dir,
+                            audit_log_path=ws.audit_log_path,
+                        )
+                        completed = service.poll_active_runs_once()
+
+            self.assertEqual(len(completed), 1)
+            self.assertEqual(tracker.get_run('30122').status, 'UNSTABLE')
+            # Must NOT recreate sessions/pr-rosidl-1018 or resurrect it in list_sessions()
+            self.assertFalse(pruned_dir.exists())
+            self.assertEqual(SessionManager(ws).list_sessions(), [])
+            # Audit log still captures the completion record
+            self.assertTrue(ws.audit_log_path.is_file())
+            audit_records = [
+                json.loads(line)
+                for line in ws.audit_log_path.read_text(encoding='utf-8').splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(any(
+                r.get('session_id') == 'pr-rosidl-1018'
+                and r.get('action') == 'jenkins_ci_completed'
+                and r.get('status') == 'UNSTABLE'
+                for r in audit_records
+            ))
+
 
 if __name__ == '__main__':
     unittest.main()

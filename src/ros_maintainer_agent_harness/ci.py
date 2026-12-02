@@ -2380,10 +2380,15 @@ class CIMonitorService:
             self._stop_event.wait(self.poll_interval)
 
     def _record_milestone_and_audit(self, run: CIRunRecord) -> None:
-        """Log timeline milestone and audit record for completed CI build."""
+        """Log timeline milestone (if session still exists) and audit record for completed CI build."""
         session_dir = self.sessions_dir / run.session_id
         from .timeline import TimelineLogger
-        timeline = TimelineLogger(run.session_id, session_dir, self.audit_log_path)
+        timeline = TimelineLogger(
+            run.session_id,
+            session_dir,
+            self.audit_log_path,
+            create_session_dir=False,
+        )
 
         dur_str = f" in {run.duration_seconds:.1f}s" if run.duration_seconds else ""
         if run.status == 'SUCCESS':
