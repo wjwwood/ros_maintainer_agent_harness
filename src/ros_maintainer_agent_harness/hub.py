@@ -187,6 +187,12 @@ def get_workspace_status(
     pending_approvals = [r.to_dict() for r in approval_mgr.list_requests(status='PENDING')]
     all_ci_runs = [r.to_dict() for r in ci_tracker.list_runs(limit=50)]
 
+    from .watch import get_watch_daemon_status, WatchStore
+
+    watch_store = WatchStore(workspace.watches_path)
+    active_watches = [w.to_dict() for w in watch_store.list_watches(include_inactive=False)]
+    watch_daemon = get_watch_daemon_status(workspace.root, state_dir=state_dir)
+
     sessions_info = session_mgr.list_sessions()
     session_summaries: List[Dict[str, Any]] = []
     running_containers_count = 0
@@ -226,6 +232,7 @@ def get_workspace_status(
         latest_ci_obj = ci_tracker.get_latest_run_for_session(s.session_id)
         latest_ci = latest_ci_obj.to_dict() if latest_ci_obj else None
         sess_approvals = [a for a in pending_approvals if a.get('session_id') == s.session_id]
+        sess_watches = [w for w in active_watches if w.get('session_id') == s.session_id]
 
         conv_id = meta.get('conversation_id') or oc_session_id
         conv_link = format_conversation_link(s.session_id, conv_id, opencode_url=oc_url)
@@ -258,6 +265,7 @@ def get_workspace_status(
             'timeline_entry_count': tl_summary['entry_count'],
             'latest_ci_run': latest_ci,
             'pending_approvals': sess_approvals,
+            'watches': sess_watches,
             'updated_at': meta.get('updated_at'),
         })
 
@@ -285,10 +293,13 @@ def get_workspace_status(
             'pending_approvals': len(pending_approvals),
             'active_ci_runs': len(active_ci_runs),
             'failed_ci_runs': len(failed_ci_runs),
+            'active_watches': len(active_watches),
         },
         'sessions': session_summaries,
         'pending_approvals': pending_approvals,
         'recent_ci_runs': all_ci_runs[:10],
+        'active_watches': active_watches,
+        'watch_daemon': watch_daemon,
     }
 
 
@@ -638,6 +649,8 @@ def build_task_conversation_prompt(
      - `ros-maintainer-harness -w {ws_str} git-push -s {session_id} -b <branch> --remote <remote> -m "<reason>"`
      - `ros-maintainer-harness -w {ws_str} ci launch -s {session_id} --comment -m "Run CI"`
        *(PR URL, distro, and affected ROS 2 packages are auto-detected from `{session_id}` when omitted).*
+     - `ros-maintainer-harness -w {ws_str} watch add -s {session_id}` (or MCP `watch_pr`) to monitor PR comments,
+       reviews, new commits, and CI completion asynchronously on the host without polling loops.
 5. **Mandatory Escalation Rule (Never Debug or Circumvent the Harness)**:
    - Do **NOT** invoke `docker` or `podman` directly; the `PreToolUse` hook routes session commands into the container.
    - Do **NOT** read or debug `ros_maintainer_agent_harness` source files (`ci.py`, `server.py`, `hooks.py`),
@@ -654,10 +667,11 @@ def seed_opencode_session_prompt(
     title: str,
     prompt: str,
     timeout: float = 10.0,
+    existing_session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Create an OpenCode session on the in-container `opencode serve` endpoint and seed its
-    initial prompt asynchronously via the OpenCode HTTP API.
+    Create (or reuse `existing_session_id` in) an OpenCode session on the in-container
+    `opencode serve` endpoint and send a prompt asynchronously via the OpenCode HTTP API.
     """
     base_url = opencode_url.rstrip('/')
     dir_q = urllib.parse.quote(str(session_dir.resolve()))
@@ -669,26 +683,29 @@ def seed_opencode_session_prompt(
         creds = base64.b64encode(f"opencode:{password}".encode('utf-8')).decode('ascii')
         headers['Authorization'] = f"Basic {creds}"
 
-    create_url = f"{base_url}/session?directory={dir_q}"
-    create_body = json.dumps({'title': title}).encode('utf-8')
-    try:
-        req = urllib.request.Request(create_url, data=create_body, headers=headers, method='POST')
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw_create = resp.read().decode('utf-8', errors='replace')
-            data = json.loads(raw_create) if raw_create.strip() else {}
-    except Exception as e:
-        return {'success': False, 'error': f"Failed to create OpenCode session at {base_url}: {e}"}
+    if existing_session_id:
+        oc_session_id: Any = existing_session_id
+    else:
+        create_url = f"{base_url}/session?directory={dir_q}"
+        create_body = json.dumps({'title': title}).encode('utf-8')
+        try:
+            req = urllib.request.Request(create_url, data=create_body, headers=headers, method='POST')
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_create = resp.read().decode('utf-8', errors='replace')
+                data = json.loads(raw_create) if raw_create.strip() else {}
+        except Exception as e:
+            return {'success': False, 'error': f"Failed to create OpenCode session at {base_url}: {e}"}
 
-    oc_session_id = (
-        data.get('id')
-        or data.get('sessionID')
-        or data.get('session_id')
-    )
-    if not oc_session_id:
-        return {
-            'success': False,
-            'error': f"OpenCode server at {base_url} did not return a session id.",
-        }
+        oc_session_id = (
+            data.get('id')
+            or data.get('sessionID')
+            or data.get('session_id')
+        )
+        if not oc_session_id:
+            return {
+                'success': False,
+                'error': f"OpenCode server at {base_url} did not return a session id.",
+            }
 
     prompt_payload = json.dumps({
         'parts': [{'type': 'text', 'text': prompt}],

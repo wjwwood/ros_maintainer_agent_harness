@@ -156,8 +156,12 @@ To conserve tokens and context window:
     `ros-maintainer-harness ci launch -s <id> --comment -m "Run CI"`. The PR URL, target distro, and affected ROS 2
     packages are auto-detected from the session when omitted. For multi-repository PR stacks, pass companion PRs via
     `extra_repos=["owner/repo#num", ...]` (or `--extra-repos owner/repo#num ...` / `owner/repo:branch`).
-- **Do not poll Jenkins in a manual loop**:
-  - Use the host gateway tool `get_ci_status(wait_for_completion=True)` or run `ros-ci-status <job_url> --wait`.
+- **Do not poll GitHub or Jenkins in a manual loop**:
+  - For asynchronous waiting on PR comments, reviews, new commits, or CI completion without burning idle LLM tokens,
+    register a host-side watch via MCP `watch_pr(session_id="<id>")` or CLI
+    `ros-maintainer-harness watch add -s <id>` (and stop with `unwatch_pr` or `watch remove -s <id>`).
+  - For short synchronous Jenkins checks, use `get_ci_status(wait_for_completion=True)` or
+    `ros-ci-status <job_url> --wait`.
 - **Concise Error Summaries**:
   - If a build fails, use `get_ci_summary` to inspect failed test names, error messages,
     and extracted compiler error excerpts rather than fetching massive raw console logs.
@@ -404,6 +408,16 @@ def get_session_agent_instructions(
       *(Note: `--pr`, `--distro`, and `--packages` are automatically detected from `{session_id}` when omitted; pass
       `--only-fixes-test` if the PR only modifies tests, and `--extra-repos <owner/repo#num ...>` or
       `<owner/repo:branch>` for multi-repository companion PRs).*
+  - **Watch PR & CI Activity Asynchronously (Zero Idle Tokens)**:
+    - MCP: `watch_pr(session_id="{session_id}")`, `list_watches(session_id="{session_id}")`,
+      `unwatch_pr(session_id="{session_id}")`
+    - CLI:
+      `ros-maintainer-harness -w {ws_str} watch add -s {session_id}`
+      `ros-maintainer-harness -w {ws_str} watch list -s {session_id}`
+      `ros-maintainer-harness -w {ws_str} watch remove -s {session_id}`
+      *(Polls GitHub with conditional ETags and local Jenkins CI status on the host, wakes this conversation on new
+      comments, reviews, commits, CI completions, or PR close/merge, and auto-stops when the PR closes or merges.
+      Do not spawn manual sleep/polling loops or ad-hoc per-PR watcher scripts).*
   - **Monitor & Summarize CI**:
     - MCP: `get_ci_status(session_id="{session_id}", wait_for_completion=True)` / `get_ci_summary(job_url_or_id="...")`
     - CLI: `ros-maintainer-harness -w {ws_str} ci status <job_url> --wait` or
@@ -530,7 +544,8 @@ def get_opencode_session_instructions(
   inside `{sess_str}`.
 - Call the host MCP launch service for this session (`{session_id}`): `log_status`, `update_session_status`,
   `check_policy`, `create_approval_request`, `git_push`, `create_pull_request`, `edit_pull_request`,
-  `push_release`, `run_bloom_release`, `launch_jenkins_ci`, `get_ci_status`, `get_ci_summary`, `find_restarted_ci`.
+  `push_release`, `run_bloom_release`, `launch_jenkins_ci`, `get_ci_status`, `get_ci_summary`, `find_restarted_ci`,
+  `watch_pr`, `unwatch_pr`, `list_watches`.
 
 ### What You Must Never Do
 - **Never access or pass another session's `session_id`** (the gateway enforces `session:{session_id}` scoping).
@@ -562,8 +577,8 @@ def get_opencode_session_instructions(
 3. **Log Milestones & Use Gateway Tools**:
    - Record milestones with `log_status(session_id="{session_id}", milestone="...", message="...")` and update status
      with `update_session_status(session_id="{session_id}", status="...")`.
-    - Use `git_push`, `launch_jenkins_ci`, `get_ci_status`, `get_ci_summary`, `create_pull_request`, and
-     `edit_pull_request` for all remote GitHub and Jenkins operations.
+   - Use `git_push`, `launch_jenkins_ci`, `get_ci_status`, `get_ci_summary`, `watch_pr`, `unwatch_pr`,
+     `create_pull_request`, and `edit_pull_request` for all remote GitHub, PR watch, and Jenkins operations.
 """
 
 

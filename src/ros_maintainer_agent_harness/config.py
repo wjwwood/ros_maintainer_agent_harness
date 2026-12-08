@@ -85,6 +85,18 @@ class ContainerPolicy:
 
 
 @dataclasses.dataclass
+class WatchPolicy:
+    default_interval_seconds: int = 180
+    min_interval_seconds: int = 30
+    max_active_watches: int = 20
+    auto_start_daemon: bool = True
+    webhook_url: Optional[str] = None
+    allow_remote_webhooks: bool = False
+    notify_command: Optional[str] = None
+    triage_command: Optional[str] = None
+
+
+@dataclasses.dataclass
 class HarnessPolicy:
     github_username: str = ''
     signing_key_id: Optional[str] = None
@@ -93,6 +105,7 @@ class HarnessPolicy:
     pull_request: PullRequestPolicy = dataclasses.field(default_factory=PullRequestPolicy)
     server: ServerConfig = dataclasses.field(default_factory=ServerConfig)
     containers: ContainerPolicy = dataclasses.field(default_factory=ContainerPolicy)
+    watch: WatchPolicy = dataclasses.field(default_factory=WatchPolicy)
 
     def is_branch_push_allowed(
         self,
@@ -332,6 +345,7 @@ def load_policy(config_path: Path) -> HarnessPolicy:
         'pull_request',
         'server',
         'containers',
+        'watch',
     }
     unknown_top = set(data.keys()) - known_top_keys
     if unknown_top:
@@ -343,7 +357,7 @@ def load_policy(config_path: Path) -> HarnessPolicy:
     policies_block = data.get('policies') or {}
     if isinstance(policies_block, dict):
         known_policy_keys = {
-            'git_push', 'git', 'jenkins_ci', 'jenkins', 'pull_request', 'server', 'containers',
+            'git_push', 'git', 'jenkins_ci', 'jenkins', 'pull_request', 'server', 'containers', 'watch',
         }
         unknown_pol = set(policies_block.keys()) - known_policy_keys
         if unknown_pol:
@@ -460,6 +474,20 @@ def load_policy(config_path: Path) -> HarnessPolicy:
         seccomp_unconfined=bool(containers_data.get('seccomp_unconfined', True)),
     )
 
+    watch_data = policies_block.get('watch') or data.get('watch') or {}
+    if not isinstance(watch_data, dict):
+        watch_data = {}
+    watch_policy = WatchPolicy(
+        default_interval_seconds=int(watch_data.get('default_interval_seconds', 180)),
+        min_interval_seconds=int(watch_data.get('min_interval_seconds', 30)),
+        max_active_watches=int(watch_data.get('max_active_watches', 20)),
+        auto_start_daemon=bool(watch_data.get('auto_start_daemon', True)),
+        webhook_url=str(watch_data['webhook_url']).strip() if watch_data.get('webhook_url') else None,
+        allow_remote_webhooks=bool(watch_data.get('allow_remote_webhooks', False)),
+        notify_command=str(watch_data['notify_command']).strip() if watch_data.get('notify_command') else None,
+        triage_command=str(watch_data['triage_command']).strip() if watch_data.get('triage_command') else None,
+    )
+
     identity_data = data.get('identity') or {}
     return HarnessPolicy(
         github_username=identity_data.get('github_username') or data.get('github_username', ''),
@@ -469,6 +497,7 @@ def load_policy(config_path: Path) -> HarnessPolicy:
         pull_request=pr_policy,
         server=server_config,
         containers=container_policy,
+        watch=watch_policy,
     )
 
 
@@ -519,4 +548,14 @@ policies:
     pids_limit: 1024
     max_concurrent_sessions: 8
     seccomp_unconfined: true
+
+  watch:
+    default_interval_seconds: 180
+    min_interval_seconds: 30
+    max_active_watches: 20
+    auto_start_daemon: true
+    webhook_url: ''
+    allow_remote_webhooks: false
+    notify_command: ''
+    triage_command: ''
 """

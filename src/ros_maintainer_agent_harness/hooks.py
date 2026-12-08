@@ -95,18 +95,25 @@ def ensure_agent_bin_symlinks() -> Dict[str, Path]:
     return created
 
 
-def _is_path_within(path_str: str, base_dir: Path) -> bool:
-    """Return True if `path_str` is `/workspace` or resolves inside `base_dir`."""
-    if not path_str:
+def _is_host_path_within(path_str: str, base_dir: Path) -> bool:
+    """Return True if `path_str` is an actual host path that resolves inside `base_dir`."""
+    if not path_str or path_str == '/workspace' or path_str.startswith('/workspace/'):
         return False
-    if path_str == '/workspace' or path_str.startswith('/workspace/'):
-        return True
     try:
         candidate = Path(path_str).expanduser().resolve()
         base_resolved = base_dir.resolve()
         return candidate == base_resolved or base_resolved in candidate.parents
     except Exception:
         return False
+
+
+def _is_path_within(path_str: str, base_dir: Path) -> bool:
+    """Return True if `path_str` is `/workspace` or resolves inside `base_dir`."""
+    if not path_str:
+        return False
+    if path_str == '/workspace' or path_str.startswith('/workspace/'):
+        return True
+    return _is_host_path_within(path_str, base_dir)
 
 
 def _is_invocation_in_workspace(
@@ -431,8 +438,9 @@ def _contains_shell_substitution(command_line: str) -> bool:
 
 
 ALLOWED_SESSION_HARNESS_SUBCOMMANDS: Dict[str, Optional[set]] = {
-    'session': {'exec', 'status', 'up', 'down', 'list', 'devcontainer', 'migrate-worktrees', None},
+    'session': {'exec', 'status', 'up', 'down', 'list', 'devcontainer', 'migrate-worktrees', 'watch', None},
     'ci': {'launch', 'status', 'summary', 'cancel', 'find-restarted', 'list', None},
+    'watch': {'add', 'list', 'remove', 'stop', 'check', 'status', None},
     'git-push': None,
     'release': {'push', 'bloom', None},
     'create-pr': None,
@@ -522,6 +530,47 @@ def _check_session_harness_subcommand(segment: str, session_id: str) -> Optional
             f"or Hub coordinator and cannot be invoked from session '{session_id}'. "
             "Ask the user to approve pending tickets or run administrative workspace commands."
         )
+
+    # Enforce session scoping on watch mutations invoked from a session conversation
+    if (subcmd == 'watch' and subaction in ('add', 'remove', 'stop')) or (
+        subcmd == 'session' and subaction == 'watch'
+    ):
+        try:
+            tokens = shlex.split(segment, posix=True)
+        except ValueError:
+            tokens = segment.split()
+        saw_session_flag = False
+        for idx, tok in enumerate(tokens):
+            target_sid = None
+            if tok in ('-s', '--session') and idx + 1 < len(tokens):
+                saw_session_flag = True
+                target_sid = tokens[idx + 1]
+            elif tok.startswith(('-s=', '--session=')):
+                saw_session_flag = True
+                target_sid = tok.split('=', 1)[1]
+            if target_sid and target_sid != session_id:
+                return (
+                    f"Session '{session_id}' cannot modify watches for another session ('{target_sid}'). "
+                    f"Pass '-s {session_id}' instead."
+                )
+
+        if subcmd == 'session' and subaction == 'watch':
+            # Find the first positional argument after 'watch'
+            try:
+                watch_idx = tokens.index('watch')
+                pos_args = [t for t in tokens[watch_idx + 1:] if not t.startswith('-')]
+                if pos_args and pos_args[0] != session_id:
+                    return (
+                        f"Session '{session_id}' cannot register a watch for another session ('{pos_args[0]}')."
+                    )
+            except ValueError:
+                pass
+
+        if subcmd == 'watch' and subaction in ('remove', 'stop') and not saw_session_flag:
+            return (
+                f"Pass '-s {session_id}' when running 'ros-maintainer-harness watch {subaction}' "
+                f"from session '{session_id}' so removal is scoped to this session."
+            )
 
     return None
 
@@ -788,14 +837,23 @@ def build_session_exec_command(
     container_workdir: str,
     command_line: str,
     explicit_workdir: bool = False,
+    explicit_session: bool = False,
+    explicit_workspace: bool = False,
 ) -> str:
     """
     Wrap `command_line` in a concise `rmah-session-exec` invocation.
-    Because the host process `Cwd` is already inside `sessions/<session_id>[/<subdir>]`,
+    When the host process `Cwd` is already inside `sessions/<session_id>[/<subdir>]`,
     `rmah-session-exec` infers workspace root, session ID, and container workdir automatically.
+    When the incoming tool call lacks a session-scoped `Cwd` (e.g. runs at `workspace_root`
+    or in an agent runtime without per-call `Cwd`), `-s <session_id>` (and `-w <ws_root>` if
+    needed) is passed explicitly so `rmah-session-exec` never fails with session-ID inference errors.
     """
     exec_bin = get_session_exec_executable()
     prefix = exec_bin
+    if explicit_workspace:
+        prefix += f" -w {shlex.quote(str(workspace_root.resolve()))}"
+    if explicit_session and session_id:
+        prefix += f" -s {shlex.quote(session_id)}"
     if explicit_workdir and container_workdir and container_workdir != '/workspace':
         prefix += f" -d {shlex.quote(container_workdir)}"
 
@@ -962,10 +1020,12 @@ def evaluate_pre_tool_use(
     session_id, session_dir, _ = session_match
     container_workdir = compute_container_workdir(cwd, session_dir)
     rewritten_cwd, needs_explicit_workdir = compute_host_session_cwd(cwd, session_dir)
-    if is_claude_format and container_workdir != '/workspace':
-        # Claude Code PreToolUse updatedInput only rewrites `command`, not `cwd`,
-        # so include `-d` when `cwd` is not already inside `session_dir`
-        if not cwd or Path(cwd).expanduser().resolve() != Path(rewritten_cwd):
+    cwd_in_session = _is_host_path_within(cwd, session_dir)
+    needs_explicit_session = not cwd_in_session
+    needs_explicit_workspace = needs_explicit_session and not _is_host_path_within(cwd, ws_root)
+    if (is_claude_format or needs_explicit_session) and container_workdir != '/workspace':
+        # Runtimes that ignore rewritten `Cwd` need explicit `-d` when targeting a subdir
+        if not cwd_in_session or Path(cwd).expanduser().resolve() != Path(rewritten_cwd):
             needs_explicit_workdir = True
 
     rewritten_cmd = build_session_exec_command(
@@ -974,6 +1034,8 @@ def evaluate_pre_tool_use(
         container_workdir=container_workdir,
         command_line=command_line,
         explicit_workdir=needs_explicit_workdir,
+        explicit_session=needs_explicit_session,
+        explicit_workspace=needs_explicit_workspace,
     )
 
     return _format_allow(

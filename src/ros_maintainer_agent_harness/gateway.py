@@ -822,8 +822,182 @@ def install_launchd_service(
 
     return {
         'success': True,
+        'service_type': 'launchd',
         'label': LAUNCHD_LABEL,
         'plist_path': str(target_path),
         'written': not print_only,
         'plist_content': plist_text,
+    }
+
+
+SYSTEMD_SERVICE_NAME = 'ros-maintainer-harness-gateway.service'
+
+
+def _systemd_quote(value: str) -> str:
+    escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def generate_systemd_unit(
+    workspace_root: Path,
+    host: str = '127.0.0.1',
+    port: int = 8765,
+    state_dir: Optional[Path] = None,
+) -> str:
+    """Generate a Linux systemd --user service unit for the host launch service."""
+    ws_root = workspace_root.resolve()
+    sdir, _, _, log_file = _gateway_paths(state_dir)
+    local_bin = Path.home() / '.local' / 'bin'
+    path_env = f"{local_bin}:/usr/local/bin:/usr/bin:/bin"
+    exec_args = [
+        sys.executable,
+        '-m',
+        'ros_maintainer_agent_harness.cli',
+        '-w',
+        str(ws_root),
+        'serve',
+        '--transport',
+        'streamable-http',
+        '--host',
+        host,
+        '--port',
+        str(port),
+        '--require-auth',
+    ]
+    exec_start = ' '.join(_systemd_quote(arg) for arg in exec_args)
+    return '\n'.join([
+        '[Unit]',
+        'Description=ROS Maintainer Agent Harness Launch Service Gateway',
+        'After=network-online.target',
+        'Wants=network-online.target',
+        '',
+        '[Service]',
+        'Type=simple',
+        f"WorkingDirectory={_systemd_quote(str(ws_root))}",
+        f"Environment={_systemd_quote(f'ROS_MAINTAINER_WS={ws_root}')}",
+        f"Environment={_systemd_quote(f'ROS_MAINTAINER_STATE_DIR={sdir}')}",
+        f"Environment={_systemd_quote(f'PATH={path_env}')}",
+        f"ExecStart={exec_start}",
+        'Restart=on-failure',
+        'RestartSec=5',
+        f"StandardOutput=append:{log_file}",
+        f"StandardError=append:{log_file}",
+        '',
+        '[Install]',
+        'WantedBy=default.target',
+        '',
+    ])
+
+
+def install_systemd_service(
+    workspace_root: Optional[Path] = None,
+    host: str = '127.0.0.1',
+    port: int = 8765,
+    state_dir: Optional[Path] = None,
+    output_path: Optional[Path] = None,
+    print_only: bool = False,
+    workspace_path: Optional[Path] = None,
+    unit_path: Optional[Path] = None,
+    enable: bool = False,
+    runner: Optional[CommandRunner] = None,
+) -> Dict[str, Any]:
+    """Write or return the Linux systemd --user unit file for the host launch service."""
+    ws_root = (workspace_root or workspace_path or Path.cwd()).resolve()
+    unit_text = generate_systemd_unit(
+        workspace_root=ws_root,
+        host=host,
+        port=port,
+        state_dir=state_dir,
+    )
+    chosen_out = output_path or unit_path
+    target_path = (
+        chosen_out.resolve()
+        if chosen_out is not None
+        else (Path.home() / '.config' / 'systemd' / 'user' / SYSTEMD_SERVICE_NAME)
+    )
+    enabled = False
+    enable_error: Optional[str] = None
+    if not print_only:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(unit_text, encoding='utf-8')
+        if enable and sys.platform.startswith('linux'):
+            active_runner = runner or get_default_runner()
+            if active_runner.which('systemctl'):
+                reload_res = active_runner.run(['systemctl', '--user', 'daemon-reload'])
+                en_res = active_runner.run(
+                    ['systemctl', '--user', 'enable', '--now', SYSTEMD_SERVICE_NAME]
+                )
+                if reload_res.returncode == 0 and en_res.returncode == 0:
+                    enabled = True
+                else:
+                    enable_error = (en_res.stderr or reload_res.stderr or '').strip()
+            else:
+                enable_error = "'systemctl' not found on PATH."
+
+    return {
+        'success': True,
+        'service_type': 'systemd',
+        'unit_name': SYSTEMD_SERVICE_NAME,
+        'unit_path': str(target_path),
+        'written': not print_only,
+        'enabled': enabled,
+        'enable_error': enable_error,
+        'unit_content': unit_text,
+    }
+
+
+def install_gateway_service(
+    workspace_root: Optional[Path] = None,
+    host: str = '127.0.0.1',
+    port: int = 8765,
+    state_dir: Optional[Path] = None,
+    output_path: Optional[Path] = None,
+    print_only: bool = False,
+    service_type: str = 'auto',
+    load: bool = False,
+    enable: bool = False,
+    workspace_path: Optional[Path] = None,
+    runner: Optional[CommandRunner] = None,
+) -> Dict[str, Any]:
+    """Install a platform-appropriate user service (launchd on macOS, systemd on Linux)."""
+    ws_root = (workspace_root or workspace_path or Path.cwd()).resolve()
+    chosen = (service_type or 'auto').strip().lower()
+    if chosen == 'auto':
+        if sys.platform == 'darwin':
+            chosen = 'launchd'
+        elif sys.platform.startswith('linux'):
+            chosen = 'systemd'
+        else:
+            return {
+                'success': False,
+                'error': (
+                    f"Automatic gateway service installation is unsupported on platform '{sys.platform}'. "
+                    "Pass --service-type launchd or --service-type systemd to generate a unit explicitly."
+                ),
+            }
+
+    if chosen == 'launchd':
+        return install_launchd_service(
+            workspace_root=ws_root,
+            host=host,
+            port=port,
+            state_dir=state_dir,
+            output_path=output_path,
+            print_only=print_only,
+            load=bool(load or enable),
+        )
+    if chosen == 'systemd':
+        return install_systemd_service(
+            workspace_root=ws_root,
+            host=host,
+            port=port,
+            state_dir=state_dir,
+            output_path=output_path,
+            print_only=print_only,
+            enable=bool(enable or load),
+            runner=runner,
+        )
+    return {
+        'success': False,
+        'error': f"Unknown service type '{service_type}'. Choose 'auto', 'launchd', or 'systemd'.",
     }

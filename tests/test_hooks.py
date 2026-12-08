@@ -690,6 +690,111 @@ class TestContainerHooks(unittest.TestCase):
         _rmtree_force(ro_session.session_dir)
         self.assertFalse(ro_session.session_dir.exists())
 
+    def test_hook_injects_explicit_session_when_cwd_outside_session_or_empty(self):
+        # 1. Linked conversation executing at workspace root -> passes -s <session_id>
+        payload_ws_root = {
+            'conversationId': 'spoke-conv-1234',
+            'workspacePaths': [str(self.ws_root)],
+            'toolCall': {
+                'name': 'run_command',
+                'arguments': {
+                    'CommandLine': 'git status',
+                    'Cwd': str(self.ws_root),
+                },
+            },
+        }
+        res_ws = evaluate_pre_tool_use(payload_ws_root, workspace_root=self.ws_root)
+        self.assertEqual(res_ws['decision'], 'allow')
+        self.assertIn('-s pr-rclcpp-160', res_ws['overwrite']['CommandLine'])
+        self.assertNotIn(' -w ', res_ws['overwrite']['CommandLine'])
+
+        # 2. Linked conversation when tool schema omits Cwd -> passes both -w <ws_root> and -s <session_id>
+        payload_no_cwd = {
+            'conversationId': 'spoke-conv-1234',
+            'workspacePaths': [str(self.ws_root)],
+            'toolCall': {
+                'name': 'run_command',
+                'arguments': {
+                    'CommandLine': 'colcon test',
+                },
+            },
+        }
+        res_no_cwd = evaluate_pre_tool_use(payload_no_cwd, workspace_root=self.ws_root)
+        self.assertEqual(res_no_cwd['decision'], 'allow')
+        self.assertIn('-s pr-rclcpp-160', res_no_cwd['overwrite']['CommandLine'])
+        self.assertIn('-w ', res_no_cwd['overwrite']['CommandLine'])
+
+        # 3. Cwd already inside session_dir -> concise form without redundant -s
+        payload_in_sess = {
+            'conversationId': 'spoke-conv-1234',
+            'workspacePaths': [str(self.ws_root)],
+            'toolCall': {
+                'name': 'run_command',
+                'arguments': {
+                    'CommandLine': 'git status',
+                    'Cwd': str(self.session.session_dir),
+                },
+            },
+        }
+        res_in_sess = evaluate_pre_tool_use(payload_in_sess, workspace_root=self.ws_root)
+        self.assertEqual(res_in_sess['decision'], 'allow')
+        self.assertNotIn('-s pr-rclcpp-160', res_in_sess['overwrite']['CommandLine'])
+
+    def test_session_exec_main_infers_workspace_from_ws_root_with_explicit_session(self):
+        with patch('ros_maintainer_agent_harness.cli.Path.cwd', return_value=self.ws_root):
+            with patch(
+                'ros_maintainer_agent_harness.cli.exec_in_session_container',
+                return_value={'success': True, 'returncode': 0, 'stdout': 'ok\n', 'stderr': ''},
+            ) as mock_exec:
+                with patch('sys.stdout', new=io.StringIO()):
+                    rc = session_exec_main(['-s', 'pr-rclcpp-160', '--', 'git status'])
+                self.assertEqual(rc, 0)
+                mock_exec.assert_called_once()
+                kwargs = mock_exec.call_args.kwargs
+                self.assertEqual(kwargs['session_id'], 'pr-rclcpp-160')
+                self.assertEqual(kwargs['workspace_root'].resolve(), self.ws_root.resolve())
+                self.assertEqual(kwargs['command'], 'git status')
+
+    def test_session_hook_watch_subcommand_allowlist_and_scoping(self):
+        def _eval(cmd: str):
+            return evaluate_pre_tool_use(
+                {
+                    'conversationId': 'spoke-conv-1234',
+                    'workspacePaths': [str(self.ws_root)],
+                    'toolCall': {
+                        'name': 'run_command',
+                        'arguments': {
+                            'CommandLine': cmd,
+                            'Cwd': str(self.session.session_dir),
+                        },
+                    },
+                },
+                workspace_root=self.ws_root,
+            )
+
+        # Allowed session-scoped watch commands pass through untouched
+        self.assertEqual(_eval('ros-maintainer-harness watch add -s pr-rclcpp-160'), {})
+        self.assertEqual(_eval('ros-maintainer-harness watch list -s pr-rclcpp-160'), {})
+        self.assertEqual(_eval('ros-maintainer-harness watch remove watch-abc123 -s pr-rclcpp-160'), {})
+        self.assertEqual(_eval('ros-maintainer-harness session watch pr-rclcpp-160'), {})
+
+        # Cross-session watch add/remove/session-watch is denied
+        res_other_add = _eval('ros-maintainer-harness watch add -s other-session')
+        self.assertEqual(res_other_add['decision'], 'deny')
+        self.assertIn('another session', res_other_add['reason'])
+
+        res_other_sess_watch = _eval('ros-maintainer-harness session watch other-session')
+        self.assertEqual(res_other_sess_watch['decision'], 'deny')
+
+        # Unscoped watch remove (missing -s) is denied in session conversations
+        res_unscoped_rm = _eval('ros-maintainer-harness watch remove watch-abc123')
+        self.assertEqual(res_unscoped_rm['decision'], 'deny')
+        self.assertIn("Pass '-s pr-rclcpp-160'", res_unscoped_rm['reason'])
+
+        # Host daemon management is denied in session conversations
+        res_daemon = _eval('ros-maintainer-harness watch daemon stop')
+        self.assertEqual(res_daemon['decision'], 'deny')
+
 
 if __name__ == '__main__':
     unittest.main()

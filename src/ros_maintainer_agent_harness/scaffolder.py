@@ -104,10 +104,13 @@ def generate_task_prompt(meta: PRMetadata, distro: str) -> str:
      colcon test-result --verbose
      ```
 
-3. **CI Launch, Status & Token Conservation**:
+3. **CI Launch, PR Watching, Status & Token Conservation**:
    - Launch Jenkins CI using a single MCP tool call (`launch_jenkins_ci`) or CLI command
      (`ros-maintainer-harness ci launch -s <session_id> --comment -m "Run CI"`). Target PR URL, distro, and affected
      packages are auto-detected from the session when omitted.
+   - To wait asynchronously for contributor replies, reviews, new commits, or CI completion without polling in a loop
+     or hitting shell timeouts, register a host-side PR watch via MCP `watch_pr(session_id="<session_id>")` or CLI
+     `ros-maintainer-harness watch add -s <session_id>`.
    - Check existing CI job runs with `ros-ci-status` or the MCP `get_ci_status` tool.
    - If CI failed, retrieve concise error diagnostics with `get_ci_summary` instead of raw logs.
 

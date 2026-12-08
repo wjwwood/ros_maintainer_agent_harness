@@ -343,6 +343,9 @@ SHARED_SESSION_AND_HUB_TOOLS = frozenset({
     'get_maintainer_rules',
     'check_policy',
     'get_session_attach_info',
+    'watch_pr',
+    'unwatch_pr',
+    'list_watches',
 })
 
 HUB_SESSION_OWNERSHIP_CHECK_TOOLS = frozenset({
@@ -357,6 +360,8 @@ HUB_SESSION_OWNERSHIP_CHECK_TOOLS = frozenset({
     'list_ci_runs',
     'cancel_ci_run',
     'list_approval_requests',
+    'watch_pr',
+    'unwatch_pr',
 })
 
 

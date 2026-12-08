@@ -91,6 +91,17 @@ _LAZY_SCAFFOLDER_ATTRS = {
     'scaffold_session_from_pr',
 }
 
+_LAZY_WATCH_ATTRS = {
+    'WatchManagerService',
+    'WatchStore',
+    'get_watch_daemon_status',
+    'read_watch_daemon_logs',
+    'register_pr_watch',
+    'run_watch_daemon_loop',
+    'start_watch_daemon',
+    'stop_watch_daemon',
+}
+
 
 def __getattr__(name: str):
     if name in _LAZY_SERVER_ATTRS:
@@ -111,6 +122,11 @@ def __getattr__(name: str):
     if name in _LAZY_SCAFFOLDER_ATTRS:
         from . import scaffolder as _scaf
         val = getattr(_scaf, name)
+        globals()[name] = val
+        return val
+    if name in _LAZY_WATCH_ATTRS:
+        from . import watch as _watch
+        val = getattr(_watch, name)
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -187,11 +203,20 @@ def handle_doctor(args: argparse.Namespace) -> int:
 
     eng = report.get('engine', {})
     gw = report.get('gateway_service', {})
+    wd = report.get('watch_daemon', {})
     hub = report.get('hub', {})
     oc = report.get('opencode', {})
 
     eng_icon = '✅' if eng.get('reachable') and not eng.get('arch_mismatch') else '⚠️ '
     gw_icon = '✅' if gw.get('running') and gw.get('version_matches_host') else '⚠️ '
+    wd_active = bool(wd.get('watch_runner_active'))
+    wd_count = int(wd.get('active_watches', 0))
+    wd_icon = '✅' if wd_active else ('ℹ️ ' if wd_count == 0 else '⚠️ ')
+    wd_mode = (
+        'gateway'
+        if wd.get('gateway_running')
+        else ('daemon' if wd.get('running') else 'idle')
+    )
     hub_icon = '✅' if hub.get('running') and hub.get('mounts_verified') else '⚠️ '
     oc_icon = '✅' if oc.get('installed') and oc.get('llm_credential_configured') else '⚠️ '
 
@@ -209,6 +234,10 @@ def handle_doctor(args: argparse.Namespace) -> int:
         f"  {gw_icon} Gateway launch service:      "
         f"running={gw.get('running')} ({gw.get('bind_host')}:{gw.get('port')}, "
         f"reachable_from_hub={gw.get('reachable_from_hub')})"
+    )
+    print(
+        f"  {wd_icon} PR/CI watch runner:          "
+        f"mode={wd_mode}, active_watches={wd_count}"
     )
     print(
         f"  {hub_icon} Hub container:               "
@@ -1038,7 +1067,8 @@ def handle_status(args: argparse.Namespace) -> int:
         f"Sessions: {summary['total_sessions']} | "
         f"Running Containers: {summary['running_containers']} | "
         f"Pending Approvals: {summary['pending_approvals']} | "
-        f"Active CI: {summary['active_ci_runs']}"
+        f"Active CI: {summary['active_ci_runs']} | "
+        f"Active Watches: {summary.get('active_watches', 0)}"
     )
     print("=" * 72)
 
@@ -1061,6 +1091,13 @@ def handle_status(args: argparse.Namespace) -> int:
                 print(f"   Latest CI:    [{ci.get('status')}] {ci.get('job_url')}")
             if s.get('pending_approvals'):
                 print(f"   Approvals:    {len(s['pending_approvals'])} pending")
+            if s.get('watches'):
+                w_labels = ', '.join(
+                    f"{w.get('watch_id')} ({w.get('owner')}/{w.get('repo')}#{w.get('pr_number')}, "
+                    f"every {w.get('interval_seconds')}s)"
+                    for w in s['watches']
+                )
+                print(f"   Watches:      {w_labels}")
             print("-" * 72)
 
     return 0
@@ -1149,7 +1186,7 @@ def handle_serve(args: argparse.Namespace) -> int:
 def handle_gateway(args: argparse.Namespace) -> int:
     from .gateway import (
         get_gateway_status,
-        install_launchd_service,
+        install_gateway_service,
         read_gateway_logs,
         restart_gateway_service,
         start_gateway_service,
@@ -1269,16 +1306,40 @@ def handle_gateway(args: argparse.Namespace) -> int:
     elif action == 'install-service':
         host = getattr(args, 'host', None) or policy.server.host or '127.0.0.1'
         port = getattr(args, 'port', None) or policy.server.port or 8765
-        res = install_launchd_service(
+        output_arg = getattr(args, 'output', None)
+        res = install_gateway_service(
             workspace_path=ws_path,
             host=host,
             port=port,
+            output_path=Path(output_arg).resolve() if output_arg else None,
+            print_only=bool(getattr(args, 'print_only', False)),
+            service_type=getattr(args, 'service_type', 'auto') or 'auto',
             load=bool(getattr(args, 'load', False)),
+            enable=bool(getattr(args, 'enable', False)),
         )
         if as_json:
             print(json.dumps(res, indent=2))
             return 0 if res.get('success') else 1
-        print(f"✅ Wrote launchd plist to: {res.get('plist_path')}")
+        if not res.get('success'):
+            print(f"Error: {res.get('error')}", file=sys.stderr)
+            return 1
+        if getattr(args, 'print_only', False):
+            content = res.get('unit_content') or res.get('plist_content') or ''
+            sys.stdout.write(content)
+            return 0
+        if res.get('service_type') == 'systemd':
+            print(f"✅ Wrote systemd user unit to: {res.get('unit_path')}")
+            if res.get('enabled'):
+                print(f"✅ Enabled and started {res.get('unit_name')} via systemctl --user.")
+            elif res.get('enable_error'):
+                print(f"⚠️  Could not enable systemd unit automatically: {res.get('enable_error')}", file=sys.stderr)
+            else:
+                print(
+                    "   To enable and start now, run:\n"
+                    f"     systemctl --user daemon-reload && systemctl --user enable --now {res.get('unit_name')}"
+                )
+        else:
+            print(f"✅ Wrote launchd plist to: {res.get('plist_path')}")
         return 0
 
     print("Run `ros-maintainer-harness gateway --help` for gateway commands.")
@@ -2010,11 +2071,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
     gw_service = gw_subparsers.add_parser(
         'install-service', parents=[ws_parent],
-        help='Generate macOS launchd plist for the Host Launch Service Gateway',
+        help='Generate macOS launchd plist or Linux systemd --user unit for the Host Launch Service Gateway',
     )
     gw_service.add_argument('--host', type=str, default=None, help='Bind host (default: 127.0.0.1)')
     gw_service.add_argument('--port', type=int, default=None, help='Bind port (default: 8765)')
-    gw_service.add_argument('--load', action='store_true', help='Run launchctl load -w after writing plist')
+    gw_service.add_argument(
+        '--service-type', choices=['auto', 'launchd', 'systemd'], default='auto',
+        help='Service manager format (default: auto-detect by OS)',
+    )
+    gw_service.add_argument('--output', type=str, default=None, help='Custom output path for generated service file')
+    gw_service.add_argument('--print-only', action='store_true', help='Print unit/plist to stdout without writing')
+    gw_service.add_argument('--load', action='store_true', help='Load/enable service immediately after writing')
+    gw_service.add_argument('--enable', action='store_true', help='Enable and start systemd --user service')
     gw_service.add_argument('--json', action='store_true', help='Output JSON result')
 
     # hub (Unprivileged Maintainer Hub container lifecycle)
@@ -2296,6 +2364,37 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     s_mig.add_argument('session_id', type=str, nargs='?', default=None, help='Session ID to migrate')
     s_mig.add_argument('--all', dest='all_sessions', action='store_true', help='Migrate all sessions in workspace')
     s_mig.add_argument('--json', action='store_true', help='Output migration result as JSON')
+
+    # session watch (convenience alias for watch add)
+    s_watch = session_subparsers.add_parser(
+        'watch', parents=[ws_parent],
+        help='Register a host-side PR and CI watch for a session (alias for `watch add`)',
+    )
+    s_watch.add_argument('session_id', type=str, help='Session ID')
+    s_watch.add_argument('--pr', '--pr-url', dest='pr', type=str, default=None, help='PR URL or shorthand')
+    s_watch.add_argument(
+        '--events', nargs='*', default=None,
+        help='Event categories to watch: comments, reviews, commits, ci, state',
+    )
+    s_watch.add_argument('--interval', type=int, default=None, help='Polling interval in seconds')
+    s_watch.add_argument('--once', action='store_true', default=False, help='Auto-stop after first wake event')
+    s_watch.add_argument(
+        '--no-auto-stop', action='store_true', default=False,
+        help='Keep watching even after the PR is closed or merged',
+    )
+    s_watch.add_argument(
+        '--notify-backend', choices=['auto', 'agentapi', 'opencode', 'webhook', 'command', 'none'],
+        default='auto', help='Wake notification backend (default: auto)',
+    )
+    s_watch.add_argument('--notify-target', type=str, default=None, help='Conversation ID or webhook URL override')
+    s_watch.add_argument(
+        '--ignore-author', dest='ignore_authors', action='append', default=None,
+        help='GitHub login to ignore for comments and reviews (repeatable)',
+    )
+    s_watch.add_argument('-m', '--reason', type=str, default='', help='Optional watch description')
+    s_watch.add_argument('--no-baseline', action='store_true', default=False, help='Skip initial baseline fetch')
+    s_watch.add_argument('--no-daemon', action='store_true', default=False, help='Do not auto-start watch daemon')
+    s_watch.add_argument('--json', action='store_true', help='Output result as JSON')
 
     # git-push (policy-guarded remote push)
     gp_parser = subparsers.add_parser(
@@ -2593,6 +2692,105 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ci_restart.add_argument('--dry-run', action='store_true', help='Perform dry-run discovery without mutating')
     ci_restart.add_argument('--json', action='store_true', help='Output result as JSON')
 
+    # watch (Host-side PR and CI watch manager)
+    watch_parser = subparsers.add_parser(
+        'watch', parents=[ws_parent],
+        help='Manage zero-idle-token host-side PR and CI watches with pluggable wake notifications',
+    )
+    watch_subparsers = watch_parser.add_subparsers(dest='watch_action')
+
+    w_add = watch_subparsers.add_parser(
+        'add', parents=[ws_parent], help='Register a PR and CI watch for a session'
+    )
+    w_add.add_argument('-s', '--session', type=str, default=None, help='Session ID (inferred from CWD if omitted)')
+    w_add.add_argument('--pr', '--pr-url', dest='pr', type=str, default=None, help='PR URL or shorthand')
+    w_add.add_argument(
+        '--events', nargs='*', default=None,
+        help='Event categories: comments, reviews, commits, ci, state (default: all)',
+    )
+    w_add.add_argument('--interval', type=int, default=None, help='Polling interval in seconds')
+    w_add.add_argument('--once', action='store_true', default=False, help='Auto-stop after first wake event')
+    w_add.add_argument(
+        '--no-auto-stop', action='store_true', default=False,
+        help='Keep watching even after the PR is closed or merged',
+    )
+    w_add.add_argument(
+        '--notify-backend', choices=['auto', 'agentapi', 'opencode', 'webhook', 'command', 'none'],
+        default='auto', help='Wake notification backend (default: auto)',
+    )
+    w_add.add_argument('--notify-target', type=str, default=None, help='Conversation ID or webhook URL override')
+    w_add.add_argument(
+        '--ignore-author', dest='ignore_authors', action='append', default=None,
+        help='GitHub login to ignore for comments and reviews (repeatable)',
+    )
+    w_add.add_argument('-m', '--reason', type=str, default='', help='Optional watch description')
+    w_add.add_argument('--no-baseline', action='store_true', default=False, help='Skip initial baseline fetch')
+    w_add.add_argument('--no-daemon', action='store_true', default=False, help='Do not auto-start watch daemon')
+    w_add.add_argument('--json', action='store_true', help='Output result as JSON')
+
+    w_list = watch_subparsers.add_parser(
+        'list', parents=[ws_parent], help='List registered PR and CI watches'
+    )
+    w_list.add_argument('-s', '--session', type=str, default=None, help='Filter by session ID')
+    w_list.add_argument('--all', dest='include_inactive', action='store_true', help='Include stopped/completed watches')
+    w_list.add_argument('--json', action='store_true', help='Output result as JSON')
+
+    for rm_alias in ('remove', 'stop'):
+        w_rm = watch_subparsers.add_parser(
+            rm_alias, parents=[ws_parent], help='Stop an active PR watch by watch ID, PR ref, or session ID'
+        )
+        w_rm.add_argument('target', nargs='?', default=None, help='Watch ID, PR shorthand/URL, or session ID')
+        w_rm.add_argument('-s', '--session', type=str, default=None, help='Session ID whose watches to stop')
+        w_rm.add_argument('-m', '--reason', type=str, default='', help='Optional reason for stopping watch')
+        w_rm.add_argument('--json', action='store_true', help='Output result as JSON')
+
+    w_check = watch_subparsers.add_parser(
+        'check', parents=[ws_parent], help='Run a single poll pass across active PR watches'
+    )
+    w_check.add_argument('-s', '--session', type=str, default=None, help='Filter by session ID')
+    w_check.add_argument('--due-only', action='store_true', default=False, help='Only poll watches past their interval')
+    w_check.add_argument('--force', action='store_true', default=False, help='Force poll all matching watches now')
+    w_check.add_argument('--dry-run', action='store_true', default=False, help='Detect events without waking/mutating')
+    w_check.add_argument('--json', action='store_true', help='Output result as JSON')
+
+    w_status = watch_subparsers.add_parser(
+        'status', parents=[ws_parent], help='Show PR watch runner status and active watches'
+    )
+    w_status.add_argument('--json', action='store_true', help='Output result as JSON')
+
+    w_daemon = watch_subparsers.add_parser(
+        'daemon', parents=[ws_parent], help='Manage the standalone host PR watch daemon'
+    )
+    wd_sub = w_daemon.add_subparsers(dest='daemon_action')
+
+    wd_start = wd_sub.add_parser('start', parents=[ws_parent], help='Start the detached host watch daemon')
+    wd_start.add_argument('--tick-seconds', type=float, default=10.0, help='Loop tick interval in seconds')
+    wd_start.add_argument(
+        '--stay-running', action='store_true', default=False,
+        help='Keep daemon running even when there are zero active watches',
+    )
+    wd_start.add_argument('--json', action='store_true', help='Output result as JSON')
+
+    wd_stop = wd_sub.add_parser('stop', parents=[ws_parent], help='Stop the host watch daemon')
+    wd_stop.add_argument('--json', action='store_true', help='Output result as JSON')
+
+    wd_status = wd_sub.add_parser('status', parents=[ws_parent], help='Show host watch daemon status')
+    wd_status.add_argument('--json', action='store_true', help='Output result as JSON')
+
+    wd_logs = wd_sub.add_parser('logs', parents=[ws_parent], help='Show trailing watch daemon logs')
+    wd_logs.add_argument('-n', '--lines', type=int, default=50, help='Number of trailing log lines (default: 50)')
+
+    wd_run = wd_sub.add_parser('run', parents=[ws_parent], help='Run the watch daemon loop in the foreground')
+    wd_run.add_argument('--tick-seconds', type=float, default=10.0, help='Loop tick interval in seconds')
+    wd_run.add_argument(
+        '--exit-when-idle', dest='exit_when_idle', action='store_true', default=False,
+        help='Exit automatically after idle grace period when no active watches remain',
+    )
+    wd_run.add_argument(
+        '--idle-grace', type=float, default=60.0,
+        help='Seconds with zero active watches before idle exit (default: 60)',
+    )
+
     # hook
     hook_parser = subparsers.add_parser(
         'hook', parents=[ws_parent], help='Lifecycle hook handlers for automatic container routing'
@@ -2611,6 +2809,253 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     h_inst.add_argument('--global-hooks', action='store_true', help='Also install in ~/.gemini/config/hooks.json')
 
     return parser.parse_args(argv)
+
+
+def handle_watch(args: argparse.Namespace) -> int:
+    WatchManagerService = _lazy('WatchManagerService')
+    WatchStore = _lazy('WatchStore')
+    get_watch_daemon_status = _lazy('get_watch_daemon_status')
+    read_watch_daemon_logs = _lazy('read_watch_daemon_logs')
+    register_pr_watch = _lazy('register_pr_watch')
+    run_watch_daemon_loop = _lazy('run_watch_daemon_loop')
+    start_watch_daemon = _lazy('start_watch_daemon')
+    stop_watch_daemon = _lazy('stop_watch_daemon')
+
+    ws_path = Path(args.workspace).resolve() if args.workspace else get_default_workspace_path()
+    layout = WorkspaceLayout(ws_path)
+    if not layout.is_initialized():
+        layout.initialize()
+
+    action = getattr(args, 'watch_action', None)
+    as_json = bool(getattr(args, 'json', False))
+
+    if action == 'add':
+        session_id = getattr(args, 'session', None)
+        if not session_id:
+            inferred = infer_session_context_from_cwd()
+            if inferred:
+                session_id = inferred[1]
+            elif os.environ.get('ROS_MAINTAINER_SESSION_ID'):
+                session_id = os.environ.get('ROS_MAINTAINER_SESSION_ID')
+            elif getattr(args, 'pr', None):
+                session_id = 'hub'
+        if not session_id:
+            msg = "Specify -s/--session <session_id> (or run inside sessions/<id>, or pass --pr <ref>)."
+            if as_json:
+                print(json.dumps({'success': False, 'error': msg}, indent=2))
+            else:
+                print(f"Error: {msg}", file=sys.stderr)
+            return 1
+
+        res = register_pr_watch(
+            workspace=layout,
+            session_id=session_id,
+            pr_ref=getattr(args, 'pr', None),
+            events=getattr(args, 'events', None),
+            interval_seconds=getattr(args, 'interval', None),
+            auto_stop_on_close=not bool(getattr(args, 'no_auto_stop', False)),
+            once=bool(getattr(args, 'once', False)),
+            notify_backend=getattr(args, 'notify_backend', 'auto') or 'auto',
+            notify_target=getattr(args, 'notify_target', None),
+            ignore_authors=getattr(args, 'ignore_authors', None),
+            reason=getattr(args, 'reason', '') or '',
+            capture_baseline=not bool(getattr(args, 'no_baseline', False)),
+            ensure_daemon=not bool(getattr(args, 'no_daemon', False)),
+        )
+        if as_json:
+            print(json.dumps(res, indent=2))
+            return 0 if res.get('success') else 1
+        if not res.get('success'):
+            print(f"❌ Failed to register watch: {res.get('error')}", file=sys.stderr)
+            return 1
+        w = res['watch']
+        verb = 'Registered' if res.get('created') else 'Updated'
+        runner_mode = (res.get('runner') or {}).get('mode', 'unknown')
+        print(
+            f"✅ {verb} watch '{w['watch_id']}' for {w['owner']}/{w['repo']}#{w['pr_number']} "
+            f"(session: {w['session_id']}, interval: {w['interval_seconds']}s, runner: {runner_mode})"
+        )
+        print(f"   Events: {', '.join(w['events'])} | Notify: {w['notify_backend']}")
+        if res.get('baseline_error'):
+            print(f"   ⚠️  Initial baseline check warning: {res['baseline_error']}", file=sys.stderr)
+        return 0
+
+    if action == 'list':
+        store = WatchStore(layout.watches_path)
+        watches = store.list_watches(
+            session_id=getattr(args, 'session', None),
+            include_inactive=bool(getattr(args, 'include_inactive', False)),
+        )
+        daemon = get_watch_daemon_status(ws_path)
+        payload = {
+            'watches': [w.to_dict() for w in watches],
+            'count': len(watches),
+            'watch_daemon': daemon,
+        }
+        if as_json:
+            print(json.dumps(payload, indent=2))
+            return 0
+        mode = 'gateway' if daemon.get('gateway_running') else ('daemon' if daemon.get('running') else 'idle')
+        print(f"=== PR/CI Watches ({len(watches)} shown, runner: {mode}) ===")
+        if not watches:
+            print("No matching watches.")
+            return 0
+        for w in watches:
+            print(
+                f"- {w.watch_id} [{w.status}] {w.shorthand} "
+                f"(session: {w.session_id}, every {w.interval_seconds}s, backend: {w.notify_backend})"
+            )
+            print(
+                f"  events={','.join(w.events)} | notifications={w.notification_count} "
+                f"| last_checked={w.last_checked_at or 'never'}"
+            )
+            if w.last_error:
+                print(f"  last_error={w.last_error}")
+        return 0
+
+    if action in ('remove', 'stop'):
+        target = getattr(args, 'target', None)
+        session_id = getattr(args, 'session', None)
+        if not target and not session_id:
+            inferred = infer_session_context_from_cwd()
+            if inferred:
+                session_id = inferred[1]
+        if not target and not session_id:
+            msg = "Specify a watch ID / PR ref or pass -s/--session <session_id>."
+            if as_json:
+                print(json.dumps({'success': False, 'error': msg}, indent=2))
+            else:
+                print(f"Error: {msg}", file=sys.stderr)
+            return 1
+
+        store = WatchStore(layout.watches_path)
+        stopped = store.stop_watch(
+            watch_id=target,
+            session_id=session_id,
+            reason=getattr(args, 'reason', '') or 'Stopped via CLI',
+        )
+        res = {
+            'success': True,
+            'stopped_count': len(stopped),
+            'stopped': [w.to_dict() for w in stopped],
+        }
+        if as_json:
+            print(json.dumps(res, indent=2))
+            return 0
+        if not stopped:
+            print("ℹ️  No matching active watches found.")
+        else:
+            for w in stopped:
+                print(f"✅ Stopped watch '{w.watch_id}' ({w.shorthand}, session: {w.session_id})")
+        return 0
+
+    if action == 'check':
+        service = WatchManagerService(layout)
+        force = not bool(getattr(args, 'due_only', False))
+        results = service.poll_due_watches_once(
+            force=force,
+            session_id=getattr(args, 'session', None),
+            dry_run=bool(getattr(args, 'dry_run', False)),
+        )
+        if as_json:
+            print(json.dumps({'checked': len(results), 'results': results}, indent=2))
+            return 0
+        if not results:
+            print("No active watches checked.")
+            return 0
+        for item in results:
+            ev_count = len(item.get('events') or [])
+            label = item.get('shorthand') or item.get('pr_url')
+            print(f"- {item['watch_id']} ({label}): {ev_count} new event(s)")
+            for ev in item.get('events') or []:
+                print(f"  * {ev.get('summary')}")
+            if item.get('error'):
+                print(f"  ⚠️  {item['error']}")
+            if item.get('auto_stopped_reason'):
+                print(f"  ℹ️  Auto-stopped: {item['auto_stopped_reason']}")
+        return 0
+
+    if action == 'status':
+        daemon = get_watch_daemon_status(ws_path)
+        store = WatchStore(layout.watches_path)
+        active = [w.to_dict() for w in store.list_watches(include_inactive=False)]
+        payload = {'watch_daemon': daemon, 'active_watches': active}
+        if as_json:
+            print(json.dumps(payload, indent=2))
+            return 0
+        mode = 'gateway' if daemon.get('gateway_running') else ('daemon' if daemon.get('running') else 'idle')
+        icon = '🟢' if daemon.get('watch_runner_active') else '⚪'
+        print(f"{icon} Watch Runner: {mode} (active watches: {len(active)}, daemon PID: {daemon.get('pid') or 'N/A'})")
+        print(f"  - Log file: {daemon.get('log_file')}")
+        return 0
+
+    if action == 'daemon':
+        d_act = getattr(args, 'daemon_action', None)
+        if d_act == 'start':
+            res = start_watch_daemon(
+                ws_path,
+                exit_when_idle=not bool(getattr(args, 'stay_running', False)),
+                tick_seconds=float(getattr(args, 'tick_seconds', 10.0) or 10.0),
+            )
+            if as_json:
+                print(json.dumps(res, indent=2))
+                return 0 if res.get('success') else 1
+            if not res.get('success'):
+                print(f"❌ Failed to start watch daemon: {res}", file=sys.stderr)
+                return 1
+            if res.get('already_running'):
+                print(f"ℹ️  Watch daemon already running (PID {res.get('pid')}).")
+            else:
+                print(f"✅ Started host watch daemon (PID {res.get('pid')}).")
+            return 0
+        if d_act == 'stop':
+            res = stop_watch_daemon(ws_path)
+            if as_json:
+                print(json.dumps(res, indent=2))
+                return 0
+            if res.get('status') == 'already_stopped':
+                print("ℹ️  Watch daemon is not running.")
+            else:
+                print(f"✅ Stopped host watch daemon (PID {res.get('pid')}).")
+            return 0
+        if d_act == 'status':
+            res = get_watch_daemon_status(ws_path)
+            if as_json:
+                print(json.dumps(res, indent=2))
+                return 0
+            icon = '🟢' if res.get('watch_runner_active') else '⚪'
+            print(
+                f"{icon} Watch Daemon: running={res.get('running')} (PID={res.get('pid') or 'N/A'}), "
+                f"gateway_running={res.get('gateway_running')}, active_watches={res.get('active_watches')}"
+            )
+            return 0
+        if d_act == 'logs':
+            text = read_watch_daemon_logs(lines=int(getattr(args, 'lines', 50) or 50))
+            if text:
+                sys.stdout.write(text)
+                if not text.endswith('\n'):
+                    sys.stdout.write('\n')
+            else:
+                print("No watch daemon logs found.")
+            return 0
+        if d_act == 'run':
+            return run_watch_daemon_loop(
+                ws_path,
+                tick_seconds=float(getattr(args, 'tick_seconds', 10.0) or 10.0),
+                exit_when_idle=bool(getattr(args, 'exit_when_idle', False)),
+                idle_grace_seconds=float(getattr(args, 'idle_grace', 60.0) or 60.0),
+            )
+        print("Run `ros-maintainer-harness watch daemon --help` for daemon commands.")
+        return 0
+
+    print("Run `ros-maintainer-harness watch --help` for watch commands.")
+    return 0
+
+
+def handle_session_watch(args: argparse.Namespace) -> int:
+    args.session = args.session_id
+    args.watch_action = 'add'
+    return handle_watch(args)
 
 
 def handle_hook(args: argparse.Namespace) -> int:
@@ -2718,6 +3163,8 @@ def main():
             return handle_session_status(args)
         elif args.session_action == 'migrate-worktrees':
             return handle_session_migrate_worktrees(args)
+        elif args.session_action == 'watch':
+            return handle_session_watch(args)
         else:
             print("Run `ros-maintainer-harness session --help` for session commands.")
             return 0
@@ -2739,6 +3186,8 @@ def main():
         return handle_approval(args)
     elif args.command == 'ci':
         return handle_ci(args)
+    elif args.command == 'watch':
+        return handle_watch(args)
     elif args.command == 'hook':
         return handle_hook(args)
 
@@ -2768,6 +3217,23 @@ def infer_session_context_from_cwd(
     return None
 
 
+def infer_workspace_root_from_cwd(cwd: Optional[Path] = None) -> Optional[Path]:
+    """
+    Walk up from `cwd` looking for a maintainer workspace root containing `sessions/` and `config/`.
+    """
+    try:
+        cur = (cwd or Path.cwd()).resolve()
+    except Exception:
+        return None
+    for candidate in (cur, *cur.parents):
+        try:
+            if (candidate / 'sessions').is_dir() and (candidate / 'config').is_dir():
+                return candidate
+        except Exception:
+            continue
+    return None
+
+
 def session_exec_main(argv: Optional[List[str]] = None) -> int:
     """
     Concise CLI entry point (`rmah-session-exec`) for executing commands inside a session container.
@@ -2789,13 +3255,14 @@ def session_exec_main(argv: Optional[List[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     inferred = infer_session_context_from_cwd()
+    inferred_ws = inferred[0] if inferred else infer_workspace_root_from_cwd()
 
     ws_path = (
         Path(args.workspace).resolve()
         if args.workspace
-        else (inferred[0] if inferred else get_default_workspace_path())
+        else (inferred_ws if inferred_ws else get_default_workspace_path())
     )
-    session_id = args.session or (inferred[1] if inferred else None)
+    session_id = args.session or (inferred[1] if inferred else os.environ.get('ROS_MAINTAINER_SESSION_ID'))
     workdir = args.workdir or (inferred[3] if inferred else '/workspace')
 
     cmd_parts = list(args.exec_command or [])

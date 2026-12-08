@@ -1219,6 +1219,10 @@ def check_token_and_environment(
 
     ready = ws_initialized and (runtime is not None) and container_token_configured
 
+    from .watch import get_watch_daemon_status
+
+    watch_daemon_report = get_watch_daemon_status(ws_root, state_dir=state_dir)
+
     return {
         'ready': ready,
         'workspace_root': str(ws_root),
@@ -1232,6 +1236,7 @@ def check_token_and_environment(
         'global_mcp_configured': global_mcp_configured,
         'engine': engine_report,
         'gateway_service': gateway_report,
+        'watch_daemon': watch_daemon_report,
         'hub': hub_report,
         'session_images': session_images_report,
         'opencode': opencode_report,
