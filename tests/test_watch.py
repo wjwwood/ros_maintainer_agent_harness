@@ -75,7 +75,13 @@ class TestWatchManager(unittest.TestCase):
         self.tmp_path = Path(self.temp_dir.name)
         self.ws_root = self.tmp_path / 'ws'
         self.state_dir = self.tmp_path / 'state'
-        self._env_patch = patch.dict(os.environ, {'ROS_MAINTAINER_STATE_DIR': str(self.state_dir)})
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                'ROS_MAINTAINER_STATE_DIR': str(self.state_dir),
+                'ROS_MAINTAINER_DISABLE_WATCH_DAEMON_AUTOSTART': '1',
+            },
+        )
         self._env_patch.start()
         self.layout = WorkspaceLayout(self.ws_root)
         self.layout.initialize()

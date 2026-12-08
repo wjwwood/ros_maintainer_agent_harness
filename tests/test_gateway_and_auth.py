@@ -595,7 +595,8 @@ class TestGatewayAndAuth(unittest.TestCase):
             self.assertIn('[Service]', unit_text)
             self.assertIn('Restart=on-failure', unit_text)
             self.assertIn('--require-auth', unit_text)
-            self.assertIn(f'ROS_MAINTAINER_WS={ws_dir.resolve()}', unit_text)
+            expected_ws = str(ws_dir.resolve()).replace('\\', '\\\\')
+            self.assertIn(f'ROS_MAINTAINER_WS={expected_ws}', unit_text)
 
             fake = FakeCommandRunner(
                 available_binaries={'systemctl': '/usr/bin/systemctl'},

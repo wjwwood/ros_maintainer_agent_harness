@@ -1508,7 +1508,10 @@ def ensure_watch_runner_active(
     if not policy.watch.auto_start_daemon:
         return {'active': False, 'mode': 'disabled', 'status': status}
 
-    in_test = bool(os.environ.get('PYTEST_CURRENT_TEST'))
+    in_test = bool(
+        os.environ.get('PYTEST_CURRENT_TEST')
+        or os.environ.get('ROS_MAINTAINER_DISABLE_WATCH_DAEMON_AUTOSTART') == '1'
+    )
     start_res = start_watch_daemon(
         ws_root,
         state_dir=state_dir,
