@@ -363,6 +363,9 @@ class TestWatchManager(unittest.TestCase):
                     res = notifier.notify(watch, events)
                     self.assertTrue(res['delivered'])
                     self.assertEqual(res['backend'], 'agentapi')
+                    call_argv = mock_run.call_args.args[0]
+                    self.assertEqual(call_argv[:3], ['/usr/bin/agentapi', 'send-message', 'conv-session-613'])
+                    self.assertNotIn('-m', call_argv)
                     call_env = mock_run.call_args.kwargs['env']
                     self.assertNotIn('ANTIGRAVITY_SOURCE_METADATA', call_env)
                     self.assertNotIn('ANTIGRAVITY_PROJECT_ID', call_env)

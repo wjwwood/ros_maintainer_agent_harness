@@ -868,7 +868,7 @@ class WatchNotifier:
         env.pop('ANTIGRAVITY_PROJECT_ID', None)
         try:
             res = subprocess.run(
-                [agentapi_bin, 'send-message', target_conv_id, '-m', message],
+                [agentapi_bin, 'send-message', target_conv_id, message],
                 capture_output=True,
                 text=True,
                 timeout=20,
