@@ -1118,6 +1118,16 @@ class SessionManager:
         except Exception:
             pass
 
+        try:
+            from .watch import WatchStore
+
+            WatchStore(self.workspace.watches_path).stop_watches_for_session(
+                session_id,
+                reason=f"Session '{session_id}' pruned",
+            )
+        except Exception:
+            pass
+
         from .git_ops import git_safe_cmd
 
         src_dir = session_dir / 'src'

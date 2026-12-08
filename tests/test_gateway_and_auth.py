@@ -45,8 +45,11 @@ from ros_maintainer_agent_harness.devcontainer import (
 )
 from ros_maintainer_agent_harness.gateway import (
     check_gateway_health,
+    generate_systemd_unit,
     get_gateway_status,
+    install_gateway_service,
     install_launchd_service,
+    install_systemd_service,
     migrate_workspace_credentials,
     read_gateway_logs,
     start_gateway_service,
@@ -573,6 +576,76 @@ class TestGatewayAndAuth(unittest.TestCase):
                     self.assertEqual(payload.get('status'), 'ok')
                 finally:
                     stop_gateway_service(state_dir=state_dir)
+
+    def test_systemd_unit_generation_and_platform_service_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / 'state'
+            ws_dir = tmp_path / 'ws'
+            layout = WorkspaceLayout(ws_dir)
+            layout.initialize()
+
+            unit_text = generate_systemd_unit(
+                workspace_root=ws_dir,
+                host='127.0.0.1',
+                port=8765,
+                state_dir=state_dir,
+            )
+            self.assertIn('[Unit]', unit_text)
+            self.assertIn('[Service]', unit_text)
+            self.assertIn('Restart=on-failure', unit_text)
+            self.assertIn('--require-auth', unit_text)
+            expected_ws = str(ws_dir.resolve()).replace('\\', '\\\\')
+            self.assertIn(f'ROS_MAINTAINER_WS={expected_ws}', unit_text)
+
+            fake = FakeCommandRunner(
+                available_binaries={'systemctl': '/usr/bin/systemctl'},
+                default_stdout='',
+            )
+            unit_out = state_dir / 'ros-maintainer-harness-gateway.service'
+            with patch('sys.platform', 'linux'):
+                res = install_systemd_service(
+                    workspace_root=ws_dir,
+                    host='127.0.0.1',
+                    port=8765,
+                    state_dir=state_dir,
+                    output_path=unit_out,
+                    enable=True,
+                    runner=fake,
+                )
+            self.assertTrue(res['success'])
+            self.assertEqual(res['service_type'], 'systemd')
+            self.assertTrue(res['written'])
+            self.assertTrue(res['enabled'])
+            self.assertTrue(unit_out.exists())
+            cmds = [' '.join(c.args) for c in fake.calls]
+            self.assertTrue(any('systemctl --user daemon-reload' in c for c in cmds))
+            self.assertTrue(
+                any('systemctl --user enable --now ros-maintainer-harness-gateway.service' in c for c in cmds)
+            )
+
+            # Auto-dispatch picks systemd on Linux and launchd on macOS
+            with patch('sys.platform', 'linux'):
+                auto_linux = install_gateway_service(
+                    workspace_root=ws_dir, state_dir=state_dir, print_only=True
+                )
+            self.assertEqual(auto_linux['service_type'], 'systemd')
+            self.assertFalse(auto_linux['written'])
+
+            with patch('sys.platform', 'darwin'):
+                auto_mac = install_gateway_service(
+                    workspace_root=ws_dir, state_dir=state_dir, print_only=True
+                )
+            self.assertEqual(auto_mac['service_type'], 'launchd')
+            self.assertFalse(auto_mac['written'])
+
+            parsed = parse_args([
+                '-w', str(ws_dir), 'gateway', 'install-service',
+                '--service-type', 'systemd', '--print-only', '--enable',
+            ])
+            self.assertEqual(parsed.service_type, 'systemd')
+            self.assertTrue(parsed.print_only)
+            self.assertTrue(parsed.enable)
 
 
 if __name__ == '__main__':

@@ -85,6 +85,12 @@ from .mcp_config import get_agent_launch_info, write_session_mcp_configs
 from .rules import MaintainerRules
 from .scaffolder import scaffold_session_from_pr as do_scaffold_from_pr
 from .timeline import TimelineLogger
+from .watch import (
+    get_watch_daemon_status,
+    register_pr_watch,
+    WatchManagerService,
+    WatchStore,
+)
 from .workspace import WorkspaceLayout
 from .worktree import SessionManager
 
@@ -3069,6 +3075,153 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
         info['success'] = True
         return info
 
+    # 32. watch_pr
+    @server.tool()
+    def watch_pr(
+        session_id: str,
+        pr_ref: Optional[str] = None,
+        events: Optional[List[str]] = None,
+        interval_seconds: Optional[int] = None,
+        auto_stop_on_close: bool = True,
+        once: bool = False,
+        notify_backend: str = 'auto',
+        notify_target: Optional[str] = None,
+        ignore_authors: Optional[List[str]] = None,
+        reason: str = '',
+    ) -> Dict[str, Any]:
+        """
+        Register a host-side PR and CI watch for a session. Polls GitHub using conditional
+        ETags (`If-None-Match` / `304 Not Modified`) and local Jenkins CI status with zero
+        idle LLM tokens, waking the session conversation when new activity occurs.
+
+        Args:
+            session_id: Active session identifier.
+            pr_ref: Optional PR URL or shorthand (auto-inferred from session.json if omitted).
+            events: Event categories to monitor ('comments', 'reviews', 'commits', 'ci', 'state').
+            interval_seconds: Polling interval in seconds (clamped to policy.watch.min_interval_seconds).
+            auto_stop_on_close: Automatically stop the watch when the PR is merged or closed (default: True).
+            once: Automatically stop the watch after the first notification fires (default: False).
+            notify_backend: Wake backend ('auto', 'agentapi', 'opencode', 'webhook', 'command', 'none').
+            notify_target: Optional target override (conversation ID or webhook URL).
+            ignore_authors: Optional list of GitHub logins whose comments/reviews should be ignored.
+            reason: Optional note describing why this watch was started.
+        """
+        return register_pr_watch(
+            workspace=workspace,
+            session_id=session_id,
+            pr_ref=pr_ref,
+            events=events,
+            interval_seconds=interval_seconds,
+            auto_stop_on_close=auto_stop_on_close,
+            once=once,
+            notify_backend=notify_backend,
+            notify_target=notify_target,
+            ignore_authors=ignore_authors,
+            reason=reason,
+        )
+
+    # 33. unwatch_pr
+    @server.tool()
+    def unwatch_pr(
+        watch_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        reason: str = '',
+    ) -> Dict[str, Any]:
+        """
+        Stop one PR watch by `watch_id` (or PR shorthand/URL) or all active watches for `session_id`.
+
+        Args:
+            watch_id: Optional watch ID (e.g. 'watch-a1b2c3d4'), PR URL, or PR shorthand.
+            session_id: Optional session ID whose active watches should be stopped.
+            reason: Optional explanation recorded in the watch store and audit log.
+        """
+        if not watch_id and not session_id:
+            return {
+                'success': False,
+                'error': "Provide either 'watch_id' or 'session_id' to stop a watch.",
+            }
+
+        watch_store = WatchStore(workspace.watches_path)
+        caller = get_active_caller()
+        if watch_id and caller and (caller.is_session or caller.is_hub):
+            target_watch = watch_store.get_watch(watch_id)
+            if target_watch is not None:
+                if caller.is_session:
+                    bound_sid = caller.session_id or caller.role.split(':', 1)[1].strip()
+                    if target_watch.session_id != bound_sid:
+                        return {
+                            'success': False,
+                            'authorized': False,
+                            'status': 'UNAUTHORIZED',
+                            'error': (
+                                f"Role '{caller.role}' cannot stop watch '{watch_id}' "
+                                f"belonging to session '{target_watch.session_id}'."
+                            ),
+                        }
+                if caller.is_hub and target_watch.session_id:
+                    smeta = read_session_metadata(workspace.sessions_dir / target_watch.session_id)
+                    if not smeta.get('started_by_hub'):
+                        return {
+                            'success': False,
+                            'authorized': False,
+                            'status': 'UNAUTHORIZED',
+                            'error': (
+                                f"Role 'hub' cannot stop watch '{watch_id}' "
+                                f"for session '{target_watch.session_id}' that it did not start."
+                            ),
+                        }
+
+        stopped = watch_store.stop_watch(
+            watch_id=watch_id,
+            session_id=session_id,
+            reason=reason or 'Stopped via unwatch_pr',
+        )
+        if stopped and workspace.audit_log_path:
+            for rec in stopped:
+                append_audit_record(
+                    workspace.audit_log_path,
+                    {
+                        'timestamp': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                        'session_id': rec.session_id,
+                        'action': 'unwatch_pr',
+                        'target': rec.pr_url,
+                        'status': 'APPROVED',
+                        'reason': reason or f"Stopped PR watch {rec.watch_id}",
+                        'details': {'watch_id': rec.watch_id},
+                    },
+                )
+        return {
+            'success': True,
+            'stopped_count': len(stopped),
+            'stopped': [w.to_dict() for w in stopped],
+        }
+
+    # 34. list_watches
+    @server.tool()
+    def list_watches(
+        session_id: Optional[str] = None,
+        include_inactive: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        List PR and CI watches registered in the maintainer workspace.
+
+        Args:
+            session_id: Optional session ID filter (automatically scoped for session tokens).
+            include_inactive: Whether to include stopped or completed watches (default: False).
+        """
+        watch_store = WatchStore(workspace.watches_path)
+        records = watch_store.list_watches(
+            session_id=session_id,
+            include_inactive=include_inactive,
+        )
+        daemon = get_watch_daemon_status(workspace.root)
+        return {
+            'success': True,
+            'count': len(records),
+            'watches': [w.to_dict() for w in records],
+            'watch_daemon': daemon,
+        }
+
     return server
 
 
@@ -3209,10 +3362,11 @@ def run_server(
     host: str = '127.0.0.1',
     port: int = 8765,
     enable_ci_monitor: bool = True,
+    enable_watch_manager: bool = True,
     require_auth: bool = False,
     allow_wide_bind: bool = False,
 ) -> None:
-    """Run the Host MCP Server Gateway with background CI monitoring."""
+    """Run the Host MCP Server Gateway with background CI monitoring and PR watch polling."""
     if transport in ('sse', 'streamable-http'):
         valid_host, host_err = validate_gateway_bind_host(host, allow_wide_bind=allow_wide_bind)
         if not valid_host:
@@ -3222,6 +3376,7 @@ def run_server(
 
     server = create_mcp_server(workspace, require_auth=require_auth)
     monitor_service = None
+    watch_service: Optional[WatchManagerService] = None
     bridge_forwarder: Optional[_TCPBridgeForwarder] = None
     if enable_ci_monitor:
         ci_tracker = CITracker(workspace.audit_dir / 'ci_runs.json')
@@ -3235,6 +3390,12 @@ def run_server(
             poll_interval_seconds=60.0,
         )
         monitor_service.start()
+
+    # Run WatchManagerService inside the singleton HTTP gateway; stdio sessions use the
+    # shared host watch daemon so multiple stdio conversations do not poll GitHub concurrently.
+    if enable_watch_manager and transport in ('sse', 'streamable-http'):
+        watch_service = WatchManagerService(workspace=workspace, tick_seconds=10.0)
+        watch_service.start()
 
     try:
         if transport == 'stdio':
@@ -3267,5 +3428,7 @@ def run_server(
     finally:
         if bridge_forwarder:
             bridge_forwarder.stop()
+        if watch_service:
+            watch_service.stop()
         if monitor_service:
             monitor_service.stop()
