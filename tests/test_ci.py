@@ -1111,6 +1111,462 @@ class TestCI(unittest.TestCase):
                 for r in audit_records
             ))
 
+    def test_launch_ci_does_not_scrape_stale_build_when_queue_not_materialized(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tracker = CITracker(Path(temp_dir) / 'ci_runs.json')
+            # Record another concurrent PR that already claimed #21588
+            tracker.record_run(
+                pr_url='https://github.com/ament/ament_cmake/pull/652',
+                session_id='pr-ament_cmake-652',
+                job_name='ci_launcher',
+                build_num=21588,
+                job_url='https://ci.ros2.org/job/ci_launcher/21588/',
+                status='SUCCESS',
+            )
+            mgr = JenkinsManager(
+                ci_server='https://ci.ros2.org',
+                tracker=tracker,
+                auth=('testuser', 'testtoken'),
+            )
+
+            seen_urls = []
+            queue_materialized = {'ready': False}
+
+            def fake_get(url, **kwargs):
+                seen_urls.append(url)
+                resp = MagicMock()
+                resp.status_code = 200
+                if 'ros2.repos' in url:
+                    resp.text = (
+                        "repositories:\n"
+                        "  ros2/rclcpp:\n"
+                        "    type: git\n"
+                        "    url: https://github.com/ros2/rclcpp.git\n"
+                        "    version: rolling\n"
+                    )
+                elif '/pulls/3083' in url:
+                    resp.json.return_value = {
+                        'head': {'ref': 'fix', 'repo': {'full_name': 'ros2/rclcpp'}},
+                        'base': {'repo': {'full_name': 'ros2/rclcpp'}},
+                    }
+                elif 'crumbIssuer' in url:
+                    resp.json.return_value = {'crumbRequestField': 'Jenkins-Crumb', 'crumb': 'c1'}
+                elif '/job/ci_launcher/api/json' in url:
+                    resp.json.return_value = {'nextBuildNumber': 21588}
+                elif '/queue/item/10753/api/json' in url:
+                    if not queue_materialized['ready']:
+                        resp.json.return_value = {'why': 'Waiting for executor', 'executable': {}}
+                    else:
+                        resp.json.return_value = {
+                            'executable': {
+                                'number': 21589,
+                                'url': 'https://ci.ros2.org/job/ci_launcher/21589/',
+                            }
+                        }
+                elif '/job/ci_launcher/21589/api/json' in url:
+                    resp.json.return_value = {
+                        'building': False,
+                        'result': 'SUCCESS',
+                        'duration': 5000,
+                        'estimatedDuration': 6000,
+                        'artifacts': [],
+                        'fullDisplayName': 'ci_launcher #21589',
+                    }
+                elif '/job/ci_launcher/21589/consoleText' in url:
+                    resp.text = (
+                        "* Linux [![Build Status](http://ci.ros2.org/buildStatus/icon?job=ci_linux&build=32019)]"
+                        "(http://ci.ros2.org/job/ci_linux/32019/)\n"
+                        "Triggering a new build of ci_linux\n"
+                        "Finished: SUCCESS\n"
+                    )
+                elif '/issues/3083/comments' in url:
+                    resp.json.return_value = [{
+                        'id': 777,
+                        'html_url': 'https://github.com/ros2/rclcpp/pull/3083#issuecomment-777',
+                        'body': (
+                            "Gist: https://gist.githubusercontent.com/testuser/gist3083hash/raw/ros2.repos\n"
+                            "ci_launcher ran: https://ci.ros2.org/queue/item/10753/\n"
+                        ),
+                    }]
+                else:
+                    resp.json.return_value = {}
+                return resp
+
+            def fake_post(url, **kwargs):
+                resp = MagicMock()
+                resp.headers = {}
+                if 'api.github.com/gists' in url:
+                    resp.status_code = 201
+                    resp.json.return_value = {
+                        'html_url': 'https://gist.github.com/testuser/gist3083hash',
+                        'files': {
+                            'ros2.repos': {
+                                'raw_url': 'https://gist.githubusercontent.com/testuser/gist3083hash/raw/ros2.repos',
+                            }
+                        },
+                    }
+                elif 'buildWithParameters' in url:
+                    resp.status_code = 201
+                    resp.headers = {'Location': 'https://ci.ros2.org/queue/item/10753/'}
+                elif '/issues/3083/comments' in url:
+                    resp.status_code = 201
+                    resp.json.return_value = {'html_url': 'https://github.com/ros2/rclcpp/pull/3083#issuecomment-777'}
+                return resp
+
+            with patch('ros_maintainer_agent_harness.ci.time.sleep'):
+                with patch.object(mgr.session, 'get', side_effect=fake_get):
+                    with patch.object(mgr.session, 'post', side_effect=fake_post):
+                        res = mgr.launch_ci(
+                            session_id='pr-rclcpp-3083',
+                            pr_url='ros2/rclcpp#3083',
+                            target_distro='rolling',
+                            comment=True,
+                            dry_run=False,
+                        )
+
+            self.assertTrue(res['success'])
+            # Must NEVER scrape speculative #21588 consoleText when queue_item_url did not materialize
+            self.assertFalse(any('/job/ci_launcher/21588/consoleText' in u for u in seen_urls))
+            self.assertEqual(res['child_jobs'], [])
+            self.assertEqual(res['build_num'], 0)
+            self.assertEqual(res['job_url'], 'https://ci.ros2.org/queue/item/10753/')
+            self.assertEqual(res['queue_item_url'], 'https://ci.ros2.org/queue/item/10753/')
+            self.assertEqual(tracker.get_run('https://ci.ros2.org/queue/item/10753/').status, 'QUEUED')
+            # Must not collide with pr-ament_cmake-652's #21588 record
+            self.assertEqual(tracker.get_run('21588').session_id, 'pr-ament_cmake-652')
+
+            # Once queue item materializes as #21589, fetch_build_status and find_restarted_ci follow it cleanly
+            queue_materialized['ready'] = True
+            with patch.object(mgr.session, 'get', side_effect=fake_get):
+                st = mgr.fetch_build_status('https://ci.ros2.org/queue/item/10753/')
+            self.assertTrue(st['success'])
+            self.assertEqual(st['status'], 'SUCCESS')
+            self.assertEqual(tracker.get_run('21589').session_id, 'pr-rclcpp-3083')
+
+            with patch.object(mgr.session, 'get', side_effect=fake_get):
+                with patch.object(mgr.session, 'patch', return_value=MagicMock(status_code=200)):
+                    bf = mgr.find_restarted_ci('ros2/rclcpp#3083', update_comment=True, session_id='pr-rclcpp-3083')
+            self.assertTrue(bf['updated_comment'])
+            self.assertEqual(bf['launcher_build'], 21589)
+            self.assertIn('ci_launcher ran: https://ci.ros2.org/job/ci_launcher/21589/', bf['updated_comment_markdown'])
+            self.assertIn('http://ci.ros2.org/job/ci_linux/32019/', bf['updated_comment_markdown'])
+
+    def test_launch_ci_rejects_mismatched_ci_ros2_repos_url_and_recovers(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tracker = CITracker(Path(temp_dir) / 'ci_runs.json')
+            mgr = JenkinsManager(
+                ci_server='https://ci.ros2.org',
+                tracker=tracker,
+                auth=('testuser', 'testtoken'),
+            )
+            scraped_consoles = []
+
+            def fake_get(url, **kwargs):
+                resp = MagicMock()
+                resp.status_code = 200
+                if 'ros2.repos' in url:
+                    resp.text = (
+                        "repositories:\n"
+                        "  ros2/rclcpp:\n"
+                        "    type: git\n"
+                        "    url: https://github.com/ros2/rclcpp.git\n"
+                        "    version: rolling\n"
+                    )
+                elif '/pulls/3083' in url:
+                    resp.json.return_value = {
+                        'head': {'ref': 'fix', 'repo': {'full_name': 'ros2/rclcpp'}},
+                        'base': {'repo': {'full_name': 'ros2/rclcpp'}},
+                    }
+                elif 'crumbIssuer' in url:
+                    resp.json.return_value = {'crumbRequestField': 'Jenkins-Crumb', 'crumb': 'c1'}
+                elif url.endswith('/job/ci_launcher/api/json'):
+                    resp.json.return_value = {'nextBuildNumber': 21588}
+                elif '/job/ci_launcher/api/json?tree=builds' in url:
+                    resp.json.return_value = {
+                        'builds': [
+                            {'number': 21589, 'result': 'SUCCESS', 'building': False},
+                            {'number': 21588, 'result': 'SUCCESS', 'building': False},
+                        ]
+                    }
+                elif '/job/ci_launcher/21588/api/json' in url:
+                    # Wrong PR's gist!
+                    resp.json.return_value = {
+                        'actions': [{
+                            'parameters': [{
+                                'name': 'CI_ROS2_REPOS_URL',
+                                'value': 'https://gist.githubusercontent.com/testuser/wronghumblegist/raw/ros2.repos',
+                            }]
+                        }]
+                    }
+                elif '/job/ci_launcher/21589/api/json' in url:
+                    resp.json.return_value = {
+                        'actions': [{
+                            'parameters': [{
+                                'name': 'CI_ROS2_REPOS_URL',
+                                'value': 'https://gist.githubusercontent.com/testuser/our3083gist/raw/ros2.repos',
+                            }]
+                        }]
+                    }
+                elif 'consoleText' in url:
+                    scraped_consoles.append(url)
+                    resp.text = (
+                        "* Linux [![Build Status](http://ci.ros2.org/buildStatus/icon?job=ci_linux&build=32019)]"
+                        "(http://ci.ros2.org/job/ci_linux/32019/)\n"
+                        "Triggering a new build of ci_linux\n"
+                        "Finished: SUCCESS\n"
+                    )
+                return resp
+
+            def fake_post(url, **kwargs):
+                resp = MagicMock()
+                resp.headers = {}
+                if 'api.github.com/gists' in url:
+                    resp.status_code = 201
+                    resp.json.return_value = {
+                        'html_url': 'https://gist.github.com/testuser/our3083gist',
+                        'files': {
+                            'ros2.repos': {
+                                'raw_url': 'https://gist.githubusercontent.com/testuser/our3083gist/raw/ros2.repos',
+                            }
+                        },
+                    }
+                elif 'buildWithParameters' in url:
+                    resp.status_code = 302
+                return resp
+
+            with patch('ros_maintainer_agent_harness.ci.time.sleep'):
+                with patch.object(mgr.session, 'get', side_effect=fake_get):
+                    with patch.object(mgr.session, 'post', side_effect=fake_post):
+                        res = mgr.launch_ci(
+                            session_id='pr-rclcpp-3083',
+                            pr_url='ros2/rclcpp#3083',
+                            target_distro='rolling',
+                            dry_run=False,
+                        )
+
+            self.assertEqual(res['build_num'], 21589)
+            self.assertEqual(scraped_consoles, ['https://ci.ros2.org/job/ci_launcher/21589/consoleText'])
+            self.assertEqual([c['build_num'] for c in res['child_jobs']], [32019])
+
+    def test_extract_child_jobs_filters_skipped_eol_windows_ci(self):
+        humble_console = (
+            "Started by user wjwwood\n"
+            "humble targets an EOL Windows version. Skipping Windows CI\n"
+            "* Linux [![Build Status](http://ci.ros2.org/buildStatus/icon?job=ci_linux&build=27901)]"
+            "(http://ci.ros2.org/job/ci_linux/27901/)\n"
+            "* Linux-aarch64 [![Build Status](http://ci.ros2.org/buildStatus/icon?job=ci_linux-aarch64&build=21901)]"
+            "(http://ci.ros2.org/job/ci_linux-aarch64/21901/)\n"
+            "* Linux-rhel [![Build Status](http://ci.ros2.org/buildStatus/icon?job=ci_linux-rhel&build=10201)]"
+            "(http://ci.ros2.org/job/ci_linux-rhel/10201/)\n"
+            "* Windows [![Build Status](http://ci.ros2.org/buildStatus/icon?job=ci_windows&build=30480)]"
+            "(http://ci.ros2.org/job/ci_windows/30480/)\n"
+            "Triggering a new build of ci_linux\n"
+            "Triggering a new build of ci_linux-aarch64\n"
+            "Triggering a new build of ci_linux-rhel\n"
+            "[parameterized-trigger] Properties file trigger_win_build.properties did not exist.\n"
+            "Not triggering due to missing file\n"
+            "Finished: SUCCESS\n"
+        )
+        badges, children = JenkinsManager.extract_child_jobs_from_console(humble_console)
+        self.assertEqual(len(badges), 3)
+        self.assertEqual([c['job_name'] for c in children], ['ci_linux', 'ci_linux-aarch64', 'ci_linux-rhel'])
+        self.assertFalse(any('ci_windows' in b for b in badges))
+
+        # Even if console only has the skip banner before Triggering lines arrive, ci_windows is excluded
+        partial_console = (
+            "humble targets an EOL Windows version. Skipping Windows CI\n"
+            "* Linux [![Build Status](http://ci.ros2.org/buildStatus/icon?job=ci_linux&build=27901)]"
+            "(http://ci.ros2.org/job/ci_linux/27901/)\n"
+            "* Windows [![Build Status](http://ci.ros2.org/buildStatus/icon?job=ci_windows&build=30480)]"
+            "(http://ci.ros2.org/job/ci_windows/30480/)\n"
+        )
+        badges2, children2 = JenkinsManager.extract_child_jobs_from_console(partial_console)
+        self.assertEqual(len(badges2), 1)
+        self.assertEqual([c['job_name'] for c in children2], ['ci_linux'])
+
+    def test_ci_tracker_and_approval_manager_cross_process_file_locking(self):
+        import os
+        import subprocess
+        import sys
+        from ros_maintainer_agent_harness.approval import ApprovalManager
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tmp = Path(temp_dir)
+            ci_file = tmp / 'ci_runs.json'
+            appr_file = tmp / 'approvals.json'
+            pkg_src = str(Path(__file__).resolve().parent.parent / 'src')
+            env = os.environ.copy()
+            existing_pp = env.get('PYTHONPATH', '')
+            env['PYTHONPATH'] = f"{pkg_src}{os.pathsep}{existing_pp}" if existing_pp else pkg_src
+
+            worker_code = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "from ros_maintainer_agent_harness.ci import CITracker\n"
+                "from ros_maintainer_agent_harness.approval import ApprovalManager\n"
+                "wid = sys.argv[1]\n"
+                "ci_t = CITracker(Path(sys.argv[2]))\n"
+                "ap_m = ApprovalManager(Path(sys.argv[3]))\n"
+                "for i in range(12):\n"
+                "    ci_t.record_run(\n"
+                "        pr_url=f'https://github.com/ros2/rclcpp/pull/{wid}',\n"
+                "        session_id=f'sess-{wid}',\n"
+                "        job_name='ci_linux',\n"
+                "        build_num=int(wid) * 100 + i,\n"
+                "        job_url=f'https://ci.ros2.org/job/ci_linux/{wid}{i:02d}/',\n"
+                "    )\n"
+                "    ap_m.create_request(f'sess-{wid}', 'git_push', f'repo:{wid}-{i}', 'concurrent test')\n"
+            )
+            procs = [
+                subprocess.Popen([sys.executable, '-c', worker_code, str(w), str(ci_file), str(appr_file)], env=env)
+                for w in (1, 2, 3)
+            ]
+            for p in procs:
+                self.assertEqual(p.wait(timeout=30), 0)
+
+            tracker = CITracker(ci_file)
+            self.assertEqual(len(tracker.list_runs(limit=100)), 36)
+            appr = ApprovalManager(appr_file)
+            self.assertEqual(len(appr.list_requests()), 36)
+
+    def test_jenkins_manager_resolves_host_token_from_workspace_state_credentials(self):
+        import os
+        from ros_maintainer_agent_harness.devcontainer import save_workspace_env_var
+        from ros_maintainer_agent_harness.workspace import WorkspaceLayout
+
+        with tempfile.TemporaryDirectory() as temp_dir, tempfile.TemporaryDirectory() as state_tmp:
+            ws_root = Path(temp_dir).resolve()
+            state_dir = Path(state_tmp).resolve()
+            layout = WorkspaceLayout(ws_root)
+            layout.initialize()
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k in ('HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'SYSTEMROOT')
+            }
+            clean_env['ROS_MAINTAINER_STATE_DIR'] = str(state_dir)
+            with patch.dict(os.environ, clean_env, clear=True):
+                save_workspace_env_var(ws_root, 'ROS_HOST_GITHUB_TOKEN', 'ghp_stored_host_token_123')
+
+                tracker = CITracker(layout.ci_runs_path)
+                mgr = JenkinsManager(ci_server='https://ci.ros2.org', tracker=tracker)
+                mock_user = MagicMock(status_code=200)
+                mock_user.json.return_value = {'login': 'wjwwood'}
+                with patch.object(mgr.session, 'get', return_value=mock_user) as mock_get:
+                    auth = mgr._resolve_github_auth()
+
+                self.assertEqual(auth, ('wjwwood', 'ghp_stored_host_token_123'))
+                self.assertEqual(
+                    mock_get.call_args.kwargs['headers']['Authorization'],
+                    'token ghp_stored_host_token_123',
+                )
+
+    def test_cancel_job_upgrades_http_to_https_with_crumb_and_cancels_queued_items(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tracker = CITracker(Path(temp_dir) / 'ci_runs.json')
+            tracker.record_run(
+                pr_url='https://github.com/ros2/rclcpp/pull/3083',
+                session_id='pr-rclcpp-3083',
+                job_name='ci_linux-aarch64',
+                build_num=24506,
+                job_url='http://ci.ros2.org/job/ci_linux-aarch64/24506/',
+                status='RUNNING',
+            )
+            tracker.record_run(
+                pr_url='https://github.com/ros2/rclcpp/pull/3083',
+                session_id='pr-rclcpp-3083',
+                job_name='ci_windows',
+                build_num=30480,
+                job_url='http://ci.ros2.org/job/ci_windows/30480/',
+                status='PENDING',
+                parameters={
+                    'CI_ROS2_REPOS_URL': 'https://gist.githubusercontent.com/wjwwood/gist3083hash/raw/ros2.repos',
+                },
+            )
+            tracker.record_run(
+                pr_url='https://github.com/ros2/rclcpp/pull/3083',
+                session_id='pr-rclcpp-3083',
+                job_name='ci_launcher',
+                build_num=0,
+                job_url='https://ci.ros2.org/queue/item/10753/',
+                status='QUEUED',
+                queue_item_url='https://ci.ros2.org/queue/item/10753/',
+            )
+
+            mgr = JenkinsManager(
+                ci_server='https://ci.ros2.org',
+                tracker=tracker,
+                auth=('testuser', 'testtoken'),
+            )
+            posted = []
+
+            def fake_get(url, **kwargs):
+                resp = MagicMock(status_code=200)
+                if 'crumbIssuer' in url:
+                    resp.json.return_value = {'crumbRequestField': 'Jenkins-Crumb', 'crumb': 'crumb-xyz'}
+                elif '/queue/api/json' in url:
+                    resp.json.return_value = {
+                        'items': [
+                            {
+                                'id': 10800,
+                                'task': {'name': 'ci_windows'},
+                                'params': (
+                                    'CI_ROS2_REPOS_URL='
+                                    'https://gist.githubusercontent.com/other/othergist/raw/ros2.repos'
+                                ),
+                            },
+                            {
+                                'id': 10801,
+                                'task': {'name': 'ci_windows'},
+                                'params': (
+                                    'CI_ROS2_REPOS_URL='
+                                    'https://gist.githubusercontent.com/wjwwood/gist3083hash/raw/ros2.repos'
+                                ),
+                            },
+                        ]
+                    }
+                return resp
+
+            def fake_post(url, **kwargs):
+                posted.append((url, kwargs))
+                resp = MagicMock()
+                if url == 'https://ci.ros2.org/job/ci_linux-aarch64/24506/stop':
+                    resp.status_code = 302
+                elif url == 'https://ci.ros2.org/job/ci_windows/30480/stop':
+                    resp.status_code = 404
+                elif url in (
+                    'https://ci.ros2.org/queue/cancelItem?id=10801',
+                    'https://ci.ros2.org/queue/cancelItem?id=10753',
+                ):
+                    resp.status_code = 204
+                else:
+                    resp.status_code = 500
+                return resp
+
+            with patch.object(mgr.session, 'get', side_effect=fake_get):
+                with patch.object(mgr.session, 'post', side_effect=fake_post):
+                    # 1. Running http:// build upgrades to https:// with crumb and allow_redirects=False
+                    res_run = mgr.cancel_job('http://ci.ros2.org/job/ci_linux-aarch64/24506/')
+                    self.assertTrue(res_run['success'])
+                    self.assertEqual(res_run['status'], 'CANCELLED')
+                    self.assertEqual(tracker.get_run('24506').status, 'CANCELLED')
+
+                    # 2. Queued build returning 404 on /stop cancels matching queue item 10801 (ignoring 10800)
+                    res_q = mgr.cancel_job('http://ci.ros2.org/job/ci_windows/30480/')
+                    self.assertTrue(res_q['success'])
+                    self.assertEqual(res_q['queue_item_id'], 10801)
+                    self.assertEqual(tracker.get_run('30480').status, 'CANCELLED')
+
+                    # 3. Direct queue item URL cancels directly via /queue/cancelItem?id=10753
+                    res_direct = mgr.cancel_job('https://ci.ros2.org/queue/item/10753/')
+                    self.assertTrue(res_direct['success'])
+                    self.assertEqual(res_direct['queue_item_id'], 10753)
+                    self.assertEqual(tracker.get_run('https://ci.ros2.org/queue/item/10753/').status, 'CANCELLED')
+
+            for post_url, post_kw in posted:
+                self.assertTrue(post_url.startswith('https://'), f"Expected https:// URL, got {post_url}")
+                self.assertFalse(post_kw.get('allow_redirects', True))
+                self.assertEqual(post_kw.get('headers', {}).get('Jenkins-Crumb'), 'crumb-xyz')
+
 
 if __name__ == '__main__':
     unittest.main()

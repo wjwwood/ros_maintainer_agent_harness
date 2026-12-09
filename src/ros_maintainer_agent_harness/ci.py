@@ -29,6 +29,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import requests
 import yaml
 
+from .file_lock import atomic_write_text, exclusive_file_lock
+from .gateway import resolve_host_github_token
+
 logger = logging.getLogger(__name__)
 
 ROS_DISTRO_TO_UBUNTU_DISTRO = {
@@ -253,12 +256,8 @@ class CITracker:
             return []
 
     def _save_runs(self, runs: List[CIRunRecord]) -> None:
-        self.storage_file.parent.mkdir(parents=True, exist_ok=True)
         data = [r.to_dict() for r in runs]
-        temp_file = self.storage_file.with_suffix(f".tmp.{os.getpid()}")
-        with open(temp_file, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2)
-        os.replace(temp_file, self.storage_file)
+        atomic_write_text(self.storage_file, json.dumps(data, indent=2) + '\n')
 
     def record_run(
         self,
@@ -285,11 +284,25 @@ class CITracker:
             parameters=parameters or {},
             queue_item_url=queue_item_url,
         )
-        with self._lock:
+        with self._lock, exclusive_file_lock(self.storage_file):
             runs = self._load_runs()
             runs.append(rec)
             self._save_runs(runs)
         return rec
+
+    @staticmethod
+    def _urls_equal(url_a: Optional[str], url_b: Optional[str]) -> bool:
+        if not url_a or not url_b:
+            return False
+        a = url_a.strip().rstrip('/')
+        b = url_b.strip().rstrip('/')
+        if a == b:
+            return True
+        if a.startswith('http://'):
+            a = 'https://' + a[len('http://'):]
+        if b.startswith('http://'):
+            b = 'https://' + b[len('http://'):]
+        return a == b
 
     @staticmethod
     def _pr_matches(run_pr_url: str, query_pr_url: str) -> bool:
@@ -304,13 +317,20 @@ class CITracker:
 
     def get_run(self, job_url_or_id: str) -> Optional[CIRunRecord]:
         """Find a run by job_url or build number or PR URL."""
-        with self._lock:
+        if not self.storage_file.exists():
+            return None
+        with self._lock, exclusive_file_lock(self.storage_file):
             runs = self._load_runs()
 
         target = job_url_or_id.strip().rstrip('/')
-        # Match by exact URL
+        # Match by exact URL (scheme-normalized http vs https)
         for r in runs:
-            if r.job_url.rstrip('/') == target:
+            if self._urls_equal(r.job_url, target):
+                return r
+
+        # Match by queue item URL
+        for r in reversed(runs):
+            if r.queue_item_url and self._urls_equal(r.queue_item_url, target):
                 return r
 
         # Match by build_num if numeric
@@ -329,7 +349,9 @@ class CITracker:
 
     def get_active_runs(self) -> List[CIRunRecord]:
         """Return all active (PENDING, QUEUED, RUNNING, or BUILDING) runs."""
-        with self._lock:
+        if not self.storage_file.exists():
+            return []
+        with self._lock, exclusive_file_lock(self.storage_file):
             runs = self._load_runs()
         return [
             r for r in runs
@@ -337,7 +359,9 @@ class CITracker:
         ]
 
     def get_active_runs_count(self, pr_url: str) -> int:
-        with self._lock:
+        if not self.storage_file.exists():
+            return 0
+        with self._lock, exclusive_file_lock(self.storage_file):
             runs = self._load_runs()
         active = [
             r for r in runs
@@ -347,7 +371,9 @@ class CITracker:
         return len(active)
 
     def get_seconds_since_last_run(self, pr_url: str) -> Optional[float]:
-        with self._lock:
+        if not self.storage_file.exists():
+            return None
+        with self._lock, exclusive_file_lock(self.storage_file):
             runs = [r for r in self._load_runs() if self._pr_matches(r.pr_url, pr_url)]
         if not runs:
             return None
@@ -355,7 +381,9 @@ class CITracker:
         return max(0.0, time.time() - latest.timestamp)
 
     def get_latest_run_for_session(self, session_id: str) -> Optional[CIRunRecord]:
-        with self._lock:
+        if not self.storage_file.exists():
+            return None
+        with self._lock, exclusive_file_lock(self.storage_file):
             runs = [r for r in self._load_runs() if r.session_id == session_id]
         if not runs:
             return None
@@ -368,7 +396,9 @@ class CITracker:
         status: Optional[str] = None,
         limit: int = 50,
     ) -> List[CIRunRecord]:
-        with self._lock:
+        if not self.storage_file.exists():
+            return []
+        with self._lock, exclusive_file_lock(self.storage_file):
             runs = self._load_runs()
 
         res = list(runs)
@@ -383,11 +413,15 @@ class CITracker:
         return res[:limit]
 
     def update_run_status(self, job_url: str, new_status: str) -> bool:
-        with self._lock:
+        if not self.storage_file.exists():
+            return False
+        with self._lock, exclusive_file_lock(self.storage_file):
             runs = self._load_runs()
             updated = False
             for r in runs:
-                if r.job_url.rstrip('/') == job_url.rstrip('/'):
+                if self._urls_equal(r.job_url, job_url) or (
+                    r.queue_item_url and self._urls_equal(r.queue_item_url, job_url)
+                ):
                     r.status = new_status
                     updated = True
             if updated:
@@ -407,12 +441,16 @@ class CITracker:
         new_build_num: Optional[int] = None,
     ) -> Optional[CIRunRecord]:
         """Update full build status and test results for a run record."""
+        if not self.storage_file.exists():
+            return None
         target_url = job_url.rstrip('/')
         updated_rec = None
-        with self._lock:
+        with self._lock, exclusive_file_lock(self.storage_file):
             runs = self._load_runs()
             for r in runs:
-                if r.job_url.rstrip('/') == target_url:
+                if self._urls_equal(r.job_url, target_url) or (
+                    r.queue_item_url and self._urls_equal(r.queue_item_url, target_url)
+                ):
                     if new_job_url:
                         r.job_url = new_job_url
                     if new_build_num is not None:
@@ -475,13 +513,33 @@ class JenkinsManager:
         ci_server: str = 'https://ci.ros2.org',
         tracker: Optional[CITracker] = None,
         auth: Optional[Tuple[str, str]] = None,
+        workspace_root: Optional[Path] = None,
+        state_dir: Optional[Path] = None,
     ):
         self.ci_server = ci_server.rstrip('/')
         self.tracker = tracker
         self.auth = auth
+        self.workspace_root = workspace_root.resolve() if workspace_root is not None else None
+        self.state_dir = state_dir.resolve() if state_dir is not None else None
+        self._last_auth_diagnostics: Dict[str, Any] = {}
         self.session = requests.Session()
         if self.auth:
             self.session.auth = self.auth
+
+    def _resolve_workspace_root(self) -> Optional[Path]:
+        if self.workspace_root is not None:
+            return self.workspace_root
+        if self.tracker is not None:
+            try:
+                sf = self.tracker.storage_file.resolve()
+                if sf.parent.name == 'audit':
+                    return sf.parent.parent
+            except Exception:
+                pass
+        env_ws = (os.environ.get('ROS_MAINTAINER_WS') or os.environ.get('ROS2_MAINTAINER_WS') or '').strip()
+        if env_ws:
+            return Path(env_ws).expanduser().resolve()
+        return None
 
     @staticmethod
     def normalize_packages(packages: Optional[Union[List[str], str]]) -> List[str]:
@@ -557,28 +615,11 @@ class JenkinsManager:
         if self.auth:
             return self.auth
 
-        token = (
-            os.environ.get('ROS_CI_GITHUB_TOKEN')
-            or os.environ.get('ROS_HOST_GITHUB_TOKEN')
-            or os.environ.get('GITHUB_ACCESS_TOKEN')
-            or os.environ.get('GITHUB_TOKEN')
-            or os.environ.get('GH_TOKEN')
-            or ''
-        ).strip()
-
-        if not token:
-            try:
-                res = subprocess.run(
-                    ['gh', 'auth', 'token'],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                if res.returncode == 0 and res.stdout.strip():
-                    token = res.stdout.strip()
-            except Exception:
-                pass
-
+        token, diag = resolve_host_github_token(
+            workspace_root=self._resolve_workspace_root(),
+            state_dir=self.state_dir,
+        )
+        self._last_auth_diagnostics = diag
         if not token:
             return None
 
@@ -841,15 +882,87 @@ class JenkinsManager:
         }
 
     @staticmethod
+    def _extract_gist_hash(url: Optional[str]) -> Optional[str]:
+        if not url:
+            return None
+        from urllib.parse import urlparse
+
+        if 'gist.githubusercontent.com' in url:
+            parts = urlparse(url).path.strip('/').split('/')
+            if len(parts) >= 2 and parts[1]:
+                return parts[1]
+        return None
+
+    def _build_matches_repos_url(
+        self,
+        job_url: str,
+        expected_repos_url: str,
+        auth: Optional[Tuple[str, str]] = None,
+    ) -> Optional[bool]:
+        """
+        Verify whether a Jenkins build's ``CI_ROS2_REPOS_URL`` parameter matches ``expected_repos_url``.
+        Returns:
+            - ``True`` if the build exposes a matching ``CI_ROS2_REPOS_URL`` parameter.
+            - ``False`` if the build does not exist yet (404) or has a conflicting ``CI_ROS2_REPOS_URL``.
+            - ``None`` if the API payload did not expose build parameters (e.g. minimal test mocks).
+        """
+        cleaned = job_url.rstrip('/')
+        expected_clean = expected_repos_url.strip()
+        expected_hash = self._extract_gist_hash(expected_clean)
+        try:
+            kwargs: Dict[str, Any] = {'timeout': 10}
+            if auth is not None:
+                kwargs['auth'] = auth
+            resp = self.session.get(
+                f'{cleaned}/api/json?tree=result,building,actions[parameters[name,value]]',
+                **kwargs,
+            )
+        except Exception:
+            return None
+
+        if resp.status_code == 404:
+            return False
+        if resp.status_code != 200:
+            return None
+        try:
+            data = resp.json()
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        for action in data.get('actions') or []:
+            if not isinstance(action, dict):
+                continue
+            for param in action.get('parameters') or []:
+                if (
+                    isinstance(param, dict)
+                    and param.get('name') == 'CI_ROS2_REPOS_URL'
+                    and isinstance(param.get('value'), str)
+                    and param['value'].strip()
+                ):
+                    actual_val = param['value'].strip()
+                    if actual_val == expected_clean:
+                        return True
+                    actual_hash = self._extract_gist_hash(actual_val)
+                    if expected_hash and actual_hash and actual_hash == expected_hash:
+                        return True
+                    return False
+        return None
+
+    @staticmethod
     def extract_child_jobs_from_console(
         console_text: str,
     ) -> Tuple[List[str], List[Dict[str, Any]]]:
-        """Extract Markdown badge lines and child job descriptors from ci_launcher console output."""
-        badge_lines: List[str] = []
-        child_jobs: List[Dict[str, Any]] = []
-        for line in (console_text or '').splitlines():
+        """
+        Extract Markdown badge lines and child job descriptors from ci_launcher console output.
+        Filters out skipped platforms (for example EOL Windows CI on Humble) when the console
+        records ``Triggering a new build of <job>`` or explicit skip / missing trigger-file notices.
+        """
+        text = console_text or ''
+        parsed_entries: List[Tuple[str, Dict[str, Any]]] = []
+        for line in text.splitlines():
             if line.startswith('* ') and '[![Build Status]' in line:
-                badge_lines.append(line)
                 m_child = re.search(
                     r'\(\s*(https?://[^)\s]+/job/([^/]+)/(\d+)/?)\s*\)',
                     line,
@@ -862,11 +975,45 @@ class JenkinsManager:
                     )
                     if not c_url.endswith('/'):
                         c_url += '/'
-                    child_jobs.append({
-                        'job_name': c_name,
-                        'build_num': c_num,
-                        'job_url': c_url,
-                    })
+                    parsed_entries.append((
+                        line,
+                        {
+                            'job_name': c_name,
+                            'build_num': c_num,
+                            'job_url': c_url,
+                        },
+                    ))
+
+        triggered_jobs = set(
+            re.findall(r'Triggering a new build of\s+([A-Za-z0-9_.-]+)', text)
+        )
+        skipped_jobs = set()
+        if (
+            re.search(r'skipping\s+windows\s+ci', text, re.IGNORECASE)
+            or re.search(r'trigger_win_build\.properties\s+did\s+not\s+exist', text, re.IGNORECASE)
+        ):
+            skipped_jobs.add('ci_windows')
+        if (
+            re.search(r'skipping\s+linux-rhel\s+ci', text, re.IGNORECASE)
+            or re.search(r'trigger_rhel_build\.properties\s+did\s+not\s+exist', text, re.IGNORECASE)
+        ):
+            skipped_jobs.add('ci_linux-rhel')
+        if re.search(r'skipping\s+linux-aarch64\s+ci', text, re.IGNORECASE):
+            skipped_jobs.add('ci_linux-aarch64')
+        if re.search(r'skipping\s+(?:macos|osx)\s+ci', text, re.IGNORECASE):
+            skipped_jobs.add('ci_osx')
+
+        badge_lines: List[str] = []
+        child_jobs: List[Dict[str, Any]] = []
+        for line, job_desc in parsed_entries:
+            jname = job_desc['job_name']
+            if jname in skipped_jobs:
+                continue
+            if triggered_jobs and jname not in triggered_jobs:
+                continue
+            badge_lines.append(line)
+            child_jobs.append(job_desc)
+
         return badge_lines, child_jobs
 
     def launch_ci(
@@ -917,9 +1064,18 @@ class JenkinsManager:
         if use_live and repo and pr_num:
             auth_pair = self._resolve_github_auth()
             if not auth_pair and not in_test_harness:
+                gh_err = (self._last_auth_diagnostics or {}).get('gh_auth_error')
+                extra_hint = ''
+                if gh_err:
+                    extra_hint = (
+                        f" (`gh auth token` failed: {gh_err}; after a Linux reboot your desktop "
+                        "keyring may be locked: unlock it or run `gh auth login`)."
+                    )
                 raise RuntimeError(
-                    "Cannot launch Jenkins CI: no host GitHub authentication token found "
-                    "(configure `gh auth login` or `ROS_CI_GITHUB_TOKEN` on the host)."
+                    "Cannot launch Jenkins CI: no host GitHub authentication token found"
+                    f"{extra_hint} Configure `gh auth login`, run "
+                    "`ros-maintainer-harness token-setup --host-token <TOKEN>`, or set "
+                    "`ROS_HOST_GITHUB_TOKEN` / `ROS_CI_GITHUB_TOKEN` on the host."
                 )
             if auth_pair:
                 username, token = auth_pair
@@ -996,14 +1152,16 @@ class JenkinsManager:
                     )
 
                 # If Jenkins returned a queue item Location header (.../queue/item/<id>/),
-                # query it to resolve the exact executable build number/URL.
+                # poll it until it materializes into an executable build (up to ~30s).
                 queue_loc = (trigger_resp.headers or {}).get('Location', '')
                 queue_item_url: Optional[str] = None
                 queue_materialized = False
+                queue_cancelled = False
                 if '/queue/item/' in queue_loc:
                     queue_item_url = f"{queue_loc.rstrip('/')}/"
                     queue_api_url = f"{queue_loc.rstrip('/')}/api/json"
-                    for _ in range(4):
+                    max_queue_polls = 30
+                    for q_attempt in range(max_queue_polls):
                         try:
                             q_resp = self.session.get(
                                 queue_api_url,
@@ -1012,6 +1170,9 @@ class JenkinsManager:
                             )
                             if q_resp.status_code == 200:
                                 q_data = q_resp.json() or {}
+                                if q_data.get('cancelled'):
+                                    queue_cancelled = True
+                                    break
                                 executable = q_data.get('executable') or {}
                                 exec_num = executable.get('number')
                                 exec_url = executable.get('url')
@@ -1026,36 +1187,96 @@ class JenkinsManager:
                                     break
                         except Exception:
                             pass
-                        time.sleep(1.0)
+                        if q_attempt + 1 < max_queue_polls:
+                            time.sleep(1.0)
 
-                # 2. Poll ci_launcher console output briefly to extract child job links & badges
+                # 2. Poll ci_launcher console output ONLY when we have an actual build URL
+                # (never scrape a speculative nextBuildNumber when queue_item_url has not materialized).
                 child_jobs: List[Dict[str, Any]] = []
                 badge_lines: List[str] = []
-                if not queue_item_url or queue_materialized:
-                    polls = 8
+                expected_repos_url = gist_info['raw_url']
+                expected_gist_hash = self._extract_gist_hash(expected_repos_url)
+                build_verified = False
+
+                if queue_item_url and not queue_materialized:
+                    # Stay QUEUED against the unique queue_item_url so we never collide with
+                    # or scrape a concurrent launch that claimed nextBuildNumber.
+                    build_num = 0
+                    job_url = queue_item_url
                 else:
-                    polls = 3
-                for _ in range(polls):
-                    try:
-                        con_resp = self.session.get(
-                            f'{job_url}consoleText',
+                    polls = 8
+                    for poll_idx in range(polls):
+                        match_res = self._build_matches_repos_url(
+                            job_url=job_url,
+                            expected_repos_url=expected_repos_url,
                             auth=(username, token),
-                            timeout=15,
                         )
-                        if con_resp.status_code == 200 and '* Linux ' in con_resp.text:
-                            badge_lines, child_jobs = self.extract_child_jobs_from_console(con_resp.text)
-                            if child_jobs:
-                                break
-                    except Exception:
-                        pass
-                    time.sleep(2.0)
+                        if match_res is False:
+                            # Either build doesn't exist yet (404) or belongs to a different PR's gist.
+                            # Try once to recover our true build number by gist hash if shifted.
+                            if expected_gist_hash:
+                                recovered = self.find_latest_job_build(
+                                    job_name=job_name,
+                                    start_build_num=max(1, build_num - 2),
+                                    gist_hash=expected_gist_hash,
+                                )
+                                rec_num = recovered.get('build_num')
+                                if (
+                                    isinstance(rec_num, int)
+                                    and rec_num != build_num
+                                    and recovered.get('status') not in ('UNKNOWN', 'ERROR', None)
+                                ):
+                                    build_num = rec_num
+                                    job_url = f'{self.ci_server}/job/{job_name}/{build_num}/'
+                                    continue
+                            if poll_idx + 1 < polls:
+                                time.sleep(2.0)
+                            continue
+                        elif match_res is True:
+                            build_verified = True
+
+                        try:
+                            con_resp = self.session.get(
+                                f'{job_url}consoleText',
+                                auth=(username, token),
+                                timeout=15,
+                            )
+                            if con_resp.status_code == 200 and '* Linux ' in con_resp.text:
+                                # Extra guard: reject console text referencing another PR's gist hash
+                                if expected_gist_hash and not build_verified:
+                                    seen_gists = set(
+                                        re.findall(
+                                            r'https://gist\.githubusercontent\.com/[^/\s]+/([A-Za-z0-9]+)/',
+                                            con_resp.text,
+                                        )
+                                    )
+                                    if seen_gists and expected_gist_hash not in seen_gists:
+                                        break
+                                # Wait for Jenkins to finish writing `Triggering a new build of ...`
+                                # / `Finished:` lines unless this is our final poll attempt.
+                                is_complete_log = (
+                                    'Finished:' in con_resp.text
+                                    or 'Not triggering' in con_resp.text
+                                    or poll_idx == polls - 1
+                                )
+                                if is_complete_log:
+                                    badge_lines, child_jobs = self.extract_child_jobs_from_console(con_resp.text)
+                                    if child_jobs or 'Finished:' in con_resp.text:
+                                        break
+                        except Exception:
+                            pass
+                        if poll_idx + 1 < polls:
+                            time.sleep(2.0)
 
                 if self.tracker:
-                    launcher_status = (
-                        'SUCCESS'
-                        if child_jobs
-                        else ('QUEUED' if queue_item_url and not queue_materialized else 'PENDING')
-                    )
+                    if queue_cancelled:
+                        launcher_status = 'CANCELLED'
+                    elif child_jobs:
+                        launcher_status = 'SUCCESS'
+                    elif queue_item_url and not queue_materialized:
+                        launcher_status = 'QUEUED'
+                    else:
+                        launcher_status = 'PENDING'
                     self.tracker.record_run(
                         pr_url=pr_url,
                         session_id=session_id,
@@ -1191,35 +1412,78 @@ class JenkinsManager:
                 updated_count += 1
         return updated_count
 
+    def _normalize_ci_url(self, url: str) -> str:
+        """
+        Upgrade ``http://`` URLs targeting ``self.ci_server``'s host to ``https://``
+        when ``self.ci_server`` uses HTTPS (prevents 301/302 POST->GET 405 errors).
+        """
+        from urllib.parse import urlparse, urlunparse
+
+        raw = (url or '').strip()
+        if not raw:
+            return raw
+        srv = urlparse(self.ci_server)
+        parsed = urlparse(raw)
+        if (
+            srv.scheme == 'https'
+            and parsed.scheme == 'http'
+            and parsed.netloc.lower() == srv.netloc.lower()
+        ):
+            return urlunparse(parsed._replace(scheme='https'))
+        return raw
+
+    def _fetch_crumb_headers(self, timeout: int = 10) -> Dict[str, str]:
+        crumb_headers: Dict[str, str] = {}
+        try:
+            crumb_resp = self.session.get(
+                f'{self.ci_server}/crumbIssuer/api/json',
+                timeout=timeout,
+            )
+            if crumb_resp.status_code == 200:
+                c_data = crumb_resp.json()
+                if isinstance(c_data, dict):
+                    c_field = c_data.get('crumbRequestField') or 'Jenkins-Crumb'
+                    c_val = c_data.get('crumb')
+                    if c_val:
+                        crumb_headers[c_field] = c_val
+        except Exception:
+            pass
+        return crumb_headers
+
     def _get_with_auth_retry(self, url: str, timeout: int) -> requests.Response:
         """Perform a GET request and retry once with GitHub OAuth credentials if Jenkins returns 401/403."""
-        resp = self.session.get(url, timeout=timeout)
+        norm_url = self._normalize_ci_url(url)
+        resp = self.session.get(norm_url, timeout=timeout)
         if resp.status_code in (401, 403) and not self.auth:
             if self._resolve_github_auth():
-                resp = self.session.get(url, timeout=timeout)
+                resp = self.session.get(norm_url, timeout=timeout)
         return resp
 
-    def _post_with_auth_retry(self, url: str, timeout: int) -> requests.Response:
-        """Perform a POST request and retry once with GitHub OAuth and CSRF crumb if Jenkins returns 401/403."""
-        resp = self.session.post(url, timeout=timeout)
-        if resp.status_code in (401, 403) and not self.auth:
-            auth_pair = self._resolve_github_auth()
-            if auth_pair:
-                crumb_headers: Dict[str, str] = {}
-                try:
-                    crumb_resp = self.session.get(
-                        f'{self.ci_server}/crumbIssuer/api/json',
-                        timeout=10,
-                    )
-                    if crumb_resp.status_code == 200:
-                        c_data = crumb_resp.json()
-                        c_field = c_data.get('crumbRequestField') or 'Jenkins-Crumb'
-                        c_val = c_data.get('crumb')
-                        if c_val:
-                            crumb_headers[c_field] = c_val
-                except Exception:
-                    pass
-                resp = self.session.post(url, headers=crumb_headers, timeout=timeout)
+    def _post_with_auth_retry(
+        self,
+        url: str,
+        timeout: int,
+        allow_redirects: bool = False,
+    ) -> requests.Response:
+        """
+        Perform a POST request with HTTPS normalization, CSRF crumb, and ``allow_redirects=False``,
+        retrying once with GitHub OAuth and CSRF crumb if Jenkins returns 401/403.
+        """
+        norm_url = self._normalize_ci_url(url)
+        headers: Dict[str, str] = self._fetch_crumb_headers(timeout=min(timeout, 10)) if self.auth else {}
+        post_kwargs: Dict[str, Any] = {'timeout': timeout, 'allow_redirects': allow_redirects}
+        if headers:
+            post_kwargs['headers'] = headers
+        resp = self.session.post(norm_url, **post_kwargs)
+        if resp.status_code in (401, 403):
+            if not self.auth:
+                self._resolve_github_auth()
+            if self.auth:
+                retry_headers = self._fetch_crumb_headers(timeout=min(timeout, 10))
+                retry_kwargs: Dict[str, Any] = {'timeout': timeout, 'allow_redirects': allow_redirects}
+                if retry_headers:
+                    retry_kwargs['headers'] = retry_headers
+                resp = self.session.post(norm_url, **retry_kwargs)
         return resp
 
     def _check_queued_build(
@@ -1379,11 +1643,100 @@ class JenkinsManager:
 
         return None
 
-    def fetch_build_status(self, job_url: str, timeout: int = 15) -> Dict[str, Any]:
+    def _poll_queue_item_url(
+        self,
+        queue_item_url: str,
+        tracked_job_url: str,
+        timeout: int = 15,
+        _allow_redirect: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Query a Jenkins `/queue/item/<id>/api/json` URL and follow executable builds once started."""
+        cleaned_q = queue_item_url.rstrip('/')
+        try:
+            q_resp = self._get_with_auth_retry(f"{cleaned_q}/api/json", timeout=min(timeout, 10))
+            if q_resp.status_code != 200:
+                return None
+            q_item = q_resp.json()
+            if not isinstance(q_item, dict):
+                return None
+            task_name = str((q_item.get('task') or {}).get('name') or 'ci_launcher')
+            if q_item.get('cancelled'):
+                if self.tracker:
+                    self.tracker.update_run(job_url=tracked_job_url, status='CANCELLED')
+                return {
+                    'success': True,
+                    'job_url': tracked_job_url.rstrip('/'),
+                    'status': 'CANCELLED',
+                    'building': False,
+                    'result': 'CANCELLED',
+                    'duration_seconds': None,
+                    'estimated_duration_seconds': None,
+                    'artifacts': [],
+                    'full_display_name': f"{task_name} (cancelled in queue)",
+                }
+            executable = q_item.get('executable') or {}
+            if isinstance(executable, dict) and executable.get('number') is not None:
+                exec_num = int(executable['number'])
+                raw_exec_url = str(executable.get('url') or '').rstrip('/')
+                exec_url = raw_exec_url or f"{self.ci_server}/job/{task_name}/{exec_num}"
+                if self.tracker and exec_url != tracked_job_url.rstrip('/'):
+                    self.tracker.update_run(
+                        job_url=tracked_job_url,
+                        status='PENDING',
+                        new_job_url=f"{exec_url}/",
+                        new_build_num=exec_num,
+                    )
+                if _allow_redirect:
+                    return self.fetch_build_status(exec_url, timeout=timeout, _check_queue=False)
+            return {
+                'success': True,
+                'job_url': tracked_job_url.rstrip('/'),
+                'status': 'QUEUED',
+                'building': False,
+                'queued': True,
+                'queue_item_url': f"{cleaned_q}/",
+                'queue_reason': q_item.get('why'),
+                'result': None,
+                'duration_seconds': None,
+                'estimated_duration_seconds': None,
+                'artifacts': [],
+                'full_display_name': f"{task_name} (queued)",
+            }
+        except Exception:
+            return None
+
+    def fetch_build_status(
+        self,
+        job_url: str,
+        timeout: int = 15,
+        queue_item_url: Optional[str] = None,
+        _check_queue: bool = True,
+    ) -> Dict[str, Any]:
         """
-        Fetch build status and details from Jenkins API (<job_url>/api/json).
+        Fetch build status and details from Jenkins API (<job_url>/api/json),
+        supporting Jenkins `/queue/item/<id>/` URLs and queued build redirections.
         """
         cleaned_url = job_url.rstrip('/')
+
+        if '/queue/item/' in cleaned_url:
+            q_info = self._poll_queue_item_url(cleaned_url, cleaned_url, timeout=timeout)
+            if q_info is not None:
+                return q_info
+            return {
+                'success': False,
+                'job_url': cleaned_url,
+                'status': 'NOT_FOUND',
+                'error': f"Queued build at '{cleaned_url}' not found on Jenkins.",
+            }
+
+        if _check_queue:
+            tracked = self.tracker.get_run(cleaned_url) if self.tracker else None
+            effective_q_url = queue_item_url or (tracked.queue_item_url if tracked else None)
+            if effective_q_url and tracked and tracked.status.upper() == 'QUEUED':
+                q_info = self._poll_queue_item_url(effective_q_url, cleaned_url, timeout=timeout)
+                if q_info is not None:
+                    return q_info
+
         api_url = f"{cleaned_url}/api/json"
 
         try:
@@ -1578,18 +1931,152 @@ class JenkinsManager:
         latest_status['timeout_reached'] = True
         return latest_status
 
+    def _find_queue_item_id_for_job(
+        self,
+        cleaned_url: str,
+        tracked: Optional[CIRunRecord],
+        timeout: int = 10,
+    ) -> Optional[int]:
+        """Locate the Jenkins queue item ID for a queued build without matching unrelated PRs."""
+        m_q = re.search(r'/queue/item/(\d+)', cleaned_url)
+        if m_q:
+            return int(m_q.group(1))
+        if tracked and tracked.queue_item_url:
+            m_tq = re.search(r'/queue/item/(\d+)', tracked.queue_item_url)
+            if m_tq:
+                return int(m_tq.group(1))
+
+        m_job = re.match(r'^https?://.+?/job/(?P<job_name>[^/]+)/(?P<build_num>\d+)$', cleaned_url)
+        job_name = m_job.group('job_name') if m_job else (tracked.job_name if tracked else None)
+        if not job_name:
+            return None
+
+        expected_repos_url = ''
+        if tracked and isinstance(tracked.parameters, dict):
+            expected_repos_url = str(tracked.parameters.get('CI_ROS2_REPOS_URL') or '').strip()
+        gist_hash = self._extract_gist_hash(expected_repos_url)
+
+        launcher_builds: set = set()
+        if self.tracker and tracked:
+            for r in self.tracker.list_runs(session_id=tracked.session_id, limit=50):
+                if (
+                    r.job_name == 'ci_launcher'
+                    and r.build_num > 0
+                    and self.tracker._pr_matches(r.pr_url, tracked.pr_url)
+                ):
+                    launcher_builds.add(r.build_num)
+
+        try:
+            q_resp = self._get_with_auth_retry(f"{self.ci_server}/queue/api/json", timeout=min(timeout, 10))
+            if q_resp.status_code != 200:
+                return None
+            q_data = q_resp.json()
+            if not isinstance(q_data, dict):
+                return None
+            for item in q_data.get('items') or []:
+                if not isinstance(item, dict):
+                    continue
+                if (item.get('task') or {}).get('name') != job_name:
+                    continue
+                qid = item.get('id')
+                if not isinstance(qid, int):
+                    continue
+                params_str = str(item.get('params') or '')
+                if expected_repos_url and expected_repos_url in params_str:
+                    return qid
+                if gist_hash and gist_hash in params_str:
+                    return qid
+                if launcher_builds:
+                    causes: List[Dict[str, Any]] = []
+                    for act in item.get('actions') or []:
+                        if isinstance(act, dict):
+                            causes.extend(c for c in (act.get('causes') or []) if isinstance(c, dict))
+                    causes.extend(c for c in (item.get('causes') or []) if isinstance(c, dict))
+                    for cause in causes:
+                        if (
+                            cause.get('upstreamProject') == 'ci_launcher'
+                            and cause.get('upstreamBuild') in launcher_builds
+                        ):
+                            return qid
+        except Exception:
+            pass
+        return None
+
+    def _cancel_queue_item(
+        self,
+        queue_item_id: int,
+        orig_job_url: str,
+        timeout: int = 15,
+    ) -> Dict[str, Any]:
+        """Cancel a queued Jenkins build via ``POST /queue/cancelItem?id=<qid>``."""
+        cancel_url = f"{self.ci_server}/queue/cancelItem?id={queue_item_id}"
+        resp = self._post_with_auth_retry(cancel_url, timeout=timeout, allow_redirects=False)
+        if resp.status_code in (200, 204, 302, 303):
+            if self.tracker:
+                self.tracker.update_run_status(orig_job_url, 'CANCELLED')
+            return {
+                'success': True,
+                'job_url': orig_job_url.rstrip('/'),
+                'status': 'CANCELLED',
+                'queue_item_id': queue_item_id,
+            }
+        return {
+            'success': False,
+            'job_url': orig_job_url.rstrip('/'),
+            'queue_item_id': queue_item_id,
+            'error': f"Failed to cancel queued item {queue_item_id}: HTTP {resp.status_code}",
+        }
+
     def cancel_job(self, job_url: str, timeout: int = 15) -> Dict[str, Any]:
         """
-        Abort / stop a running Jenkins job.
+        Abort / stop a running or queued Jenkins job.
+        Normalizes ``http://`` URLs to ``https://``, passes CSRF crumb and ``allow_redirects=False``,
+        and falls back to ``POST /queue/cancelItem?id=<qid>`` when the build is still queued (HTTP 404).
         """
         cleaned_url = job_url.rstrip('/')
-        stop_url = f"{cleaned_url}/stop"
+        tracked = self.tracker.get_run(cleaned_url) if self.tracker else None
+
         try:
-            resp = self._post_with_auth_retry(stop_url, timeout=timeout)
-            if resp.status_code in (200, 302):
+            # 1. Direct queue item URL
+            m_q = re.search(r'/queue/item/(\d+)$', cleaned_url)
+            if m_q:
+                return self._cancel_queue_item(int(m_q.group(1)), job_url, timeout=timeout)
+
+            # 2. Attempt stopping the running build
+            stop_url = self._normalize_ci_url(f"{cleaned_url}/stop")
+            resp = self._post_with_auth_retry(stop_url, timeout=timeout, allow_redirects=False)
+            if resp.status_code in (200, 204, 302, 303):
                 if self.tracker:
                     self.tracker.update_run_status(job_url, 'CANCELLED')
                 return {'success': True, 'job_url': cleaned_url, 'status': 'CANCELLED'}
+
+            # 3. If build is not materialized yet (404) or tracked as QUEUED, cancel via queue API
+            if resp.status_code == 404 or (tracked and tracked.status.upper() == 'QUEUED'):
+                qid = self._find_queue_item_id_for_job(cleaned_url, tracked, timeout=min(timeout, 10))
+                if qid is not None:
+                    q_res = self._cancel_queue_item(qid, job_url, timeout=timeout)
+                    if q_res.get('success'):
+                        return q_res
+                    # If cancelItem returned 404, the item may have just left the queue and started
+                    if tracked and tracked.queue_item_url:
+                        q_info = self._poll_queue_item_url(
+                            tracked.queue_item_url,
+                            cleaned_url,
+                            timeout=min(timeout, 10),
+                            _allow_redirect=False,
+                        )
+                        if q_info and q_info.get('status') == 'CANCELLED':
+                            return {'success': True, 'job_url': cleaned_url, 'status': 'CANCELLED'}
+                    return q_res
+                return {
+                    'success': False,
+                    'job_url': cleaned_url,
+                    'error': (
+                        f"Failed to stop job: HTTP {resp.status_code} "
+                        "(build not found and no matching queued item found in Jenkins queue)."
+                    ),
+                }
+
             return {
                 'success': False,
                 'job_url': cleaned_url,
@@ -1655,6 +2142,14 @@ class JenkinsManager:
         if m_launch:
             launcher_build = int(m_launch.group('num'))
 
+        launcher_queue_url: Optional[str] = None
+        m_q = re.search(
+            r'ci_launcher ran:\s*(?P<qurl>https?://[^\s]+/queue/item/\d+/?)',
+            body,
+        )
+        if m_q:
+            launcher_queue_url = m_q.group('qurl')
+
         job_pattern = re.compile(
             r'^(?P<line>\s*\*\s*(?P<platform>[^\[\n]+?)\s*\[!\[Build Status\]\('
             r'(?P<badge_url>https?://[^)]*?job=(?P<job_name>[a-zA-Z0-9_\-]+)&build=(?P<build_num>\d+)[^)]*)\)'
@@ -1681,6 +2176,7 @@ class JenkinsManager:
             'gist_hash': gist_hash,
             'branch_name': branch_name,
             'launcher_build': launcher_build,
+            'launcher_queue_url': launcher_queue_url,
             'jobs': jobs,
         }
 
@@ -1757,7 +2253,7 @@ class JenkinsManager:
                                     is_match = True
 
                 if is_match:
-                    status = 'RUNNING' if b_data.get('building') else (b_data.get('result') or 'UNKNOWN')
+                    status = 'RUNNING' if b_data.get('building') else (b_data.get('result') or 'PENDING')
                     matching_builds.append((b_num, status))
             except Exception:
                 continue
@@ -1874,8 +2370,25 @@ class JenkinsManager:
         """
         server = self.ci_server.rstrip('/')
         orig_launcher_num = ci_info.get('launcher_build')
+        orig_queue_url = ci_info.get('launcher_queue_url')
         gist_hash = ci_info.get('gist_hash')
         resolved_num = orig_launcher_num
+
+        if resolved_num is None and orig_queue_url:
+            try:
+                q_resp = self._get_with_auth_retry(f"{orig_queue_url.rstrip('/')}/api/json", timeout=10)
+                if q_resp.status_code == 200:
+                    q_data = q_resp.json() or {}
+                    executable = q_data.get('executable') or {}
+                    if isinstance(executable, dict) and executable.get('number') is not None:
+                        resolved_num = int(executable['number'])
+                    elif not q_data.get('cancelled'):
+                        return {
+                            'status': 'QUEUED',
+                            'queue_item_url': orig_queue_url,
+                        }
+            except Exception:
+                pass
 
         if resolved_num is not None:
             check_url = (
@@ -1957,6 +2470,11 @@ class JenkinsManager:
                 f'/job/ci_launcher/{resolved_num}\\1',
                 base_body,
             )
+        elif orig_queue_url:
+            base_body = base_body.replace(
+                orig_queue_url,
+                f"{server}/job/ci_launcher/{resolved_num}/",
+            )
 
         badges_block = '\n'.join(badge_lines)
         m_ran = re.search(r'^(.*ci_launcher ran:\s*https?://[^\n]+)$', base_body, re.MULTILINE)
@@ -1969,7 +2487,7 @@ class JenkinsManager:
             backfilled_body = f"{base_body.rstrip()}\n{badges_block}\n"
 
         if self.tracker:
-            orig_url = f"{server}/job/ci_launcher/{orig_launcher_num or resolved_num}/"
+            orig_url = orig_queue_url or f"{server}/job/ci_launcher/{orig_launcher_num or resolved_num}/"
             resolved_url = f"{server}/job/ci_launcher/{resolved_num}/"
             launcher_rec = self.tracker.get_run(orig_url) or self.tracker.get_run(resolved_url)
             rec_pr_url = (

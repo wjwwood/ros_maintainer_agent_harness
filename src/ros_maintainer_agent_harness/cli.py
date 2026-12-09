@@ -198,7 +198,7 @@ def handle_doctor(args: argparse.Namespace) -> int:
     ws_icon = '✅' if report['workspace_initialized'] else '❌'
     rt_icon = '✅' if report['container_runtime'] else '❌'
     tok_icon = '✅' if report['container_token_configured'] else '⚠️ '
-    host_icon = '✅' if report['host_token_configured'] else 'ℹ️ '
+    host_icon = '✅' if report['host_token_configured'] else '⚠️ '
     mcp_icon = '✅' if report['global_mcp_configured'] else '⚠️ '
 
     eng = report.get('engine', {})
@@ -253,7 +253,16 @@ def handle_doctor(args: argparse.Namespace) -> int:
         f"  {tok_icon} Container GitHub token:      "
         f"{report['container_token_configured']} (mode: {report['container_token_mode']})"
     )
-    print(f"  {host_icon} Host GitHub auth detected:   {report['host_token_configured']}")
+    host_src = report.get('host_auth_source') or ('unknown' if report['host_token_configured'] else 'none')
+    host_err_note = (
+        f", gh_error={report['gh_auth_error']}"
+        if report.get('gh_auth_error') and not report['host_token_configured']
+        else ''
+    )
+    print(
+        f"  {host_icon} Host GitHub auth detected:   "
+        f"{report['host_token_configured']} (source: {host_src}{host_err_note})"
+    )
     print(f"  {mcp_icon} Global MCP config installed: {report['global_mcp_configured']}")
 
     if report['warnings']:
@@ -1465,7 +1474,11 @@ def handle_ci(args: argparse.Namespace) -> int:
     layout = WorkspaceLayout(ws_path)
     ci_tracker = CITracker(layout.ci_runs_path)
     policy = layout.get_policy()
-    jenkins_mgr = JenkinsManager(ci_server=policy.jenkins_ci.ci_server, tracker=ci_tracker)
+    jenkins_mgr = JenkinsManager(
+        ci_server=policy.jenkins_ci.ci_server,
+        tracker=ci_tracker,
+        workspace_root=layout.root,
+    )
 
     if args.ci_action == 'list':
         runs = ci_tracker.list_runs(session_id=args.session, pr_url=args.pr, status=args.status, limit=args.limit)
