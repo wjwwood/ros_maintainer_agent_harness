@@ -1437,9 +1437,14 @@ class TestCI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir, tempfile.TemporaryDirectory() as state_tmp:
             ws_root = Path(temp_dir).resolve()
             state_dir = Path(state_tmp).resolve()
-            with patch.dict(os.environ, {'ROS_MAINTAINER_STATE_DIR': str(state_dir)}, clear=True):
-                layout = WorkspaceLayout(ws_root)
-                layout.initialize()
+            layout = WorkspaceLayout(ws_root)
+            layout.initialize()
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k in ('HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'SYSTEMROOT')
+            }
+            clean_env['ROS_MAINTAINER_STATE_DIR'] = str(state_dir)
+            with patch.dict(os.environ, clean_env, clear=True):
                 save_workspace_env_var(ws_root, 'ROS_HOST_GITHUB_TOKEN', 'ghp_stored_host_token_123')
 
                 tracker = CITracker(layout.ci_runs_path)

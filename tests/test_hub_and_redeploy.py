@@ -14,6 +14,7 @@
 
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -485,7 +486,6 @@ class TestHubRedeployAndDoctor(unittest.TestCase):
             state_dir = Path(state_tmp).resolve()
             layout = WorkspaceLayout(ws_root)
             layout.initialize()
-            save_workspace_env_var(ws_root, 'ROS_CONTAINER_GITHUB_TOKEN', 'none')
 
             gh_fail_runner = FakeCommandRunner(
                 available_binaries={'docker': '/usr/bin/docker', 'gh': '/usr/bin/gh'}
@@ -495,10 +495,16 @@ class TestHubRedeployAndDoctor(unittest.TestCase):
                 returncode=1,
                 stderr='no oauth token found for github.com\n',
             )
-            with patch.dict('os.environ', {'ROS_MAINTAINER_STATE_DIR': str(state_dir)}, clear=True), patch(
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k in ('HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'SYSTEMROOT')
+            }
+            clean_env['ROS_MAINTAINER_STATE_DIR'] = str(state_dir)
+            with patch.dict(os.environ, clean_env, clear=True), patch(
                 'ros_maintainer_agent_harness.gateway.get_gateway_status',
                 return_value={'running': False, 'host': '127.0.0.1', 'port': 8765},
             ):
+                save_workspace_env_var(ws_root, 'ROS_CONTAINER_GITHUB_TOKEN', 'none')
                 rep_locked = check_token_and_environment(ws_root, runner=gh_fail_runner, state_dir=state_dir)
                 self.assertFalse(rep_locked['host_token_configured'])
                 self.assertEqual(rep_locked['host_auth_source'], 'none')
