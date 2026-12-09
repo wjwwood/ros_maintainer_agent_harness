@@ -479,6 +479,40 @@ class TestHubRedeployAndDoctor(unittest.TestCase):
             self.assertIn('hub', parsed)
             self.assertIn('opencode', parsed)
 
+    def test_doctor_warns_on_locked_keyring_gh_auth_failure_and_honors_stored_host_token(self):
+        with tempfile.TemporaryDirectory() as temp_dir, tempfile.TemporaryDirectory() as state_tmp:
+            ws_root = Path(temp_dir).resolve()
+            state_dir = Path(state_tmp).resolve()
+            layout = WorkspaceLayout(ws_root)
+            layout.initialize()
+            save_workspace_env_var(ws_root, 'ROS_CONTAINER_GITHUB_TOKEN', 'none')
+
+            gh_fail_runner = FakeCommandRunner(
+                available_binaries={'docker': '/usr/bin/docker', 'gh': '/usr/bin/gh'}
+            )
+            gh_fail_runner.add_prefix_response(
+                ['gh', 'auth', 'token'],
+                returncode=1,
+                stderr='no oauth token found for github.com\n',
+            )
+            with patch.dict('os.environ', {'ROS_MAINTAINER_STATE_DIR': str(state_dir)}, clear=True), patch(
+                'ros_maintainer_agent_harness.gateway.get_gateway_status',
+                return_value={'running': False, 'host': '127.0.0.1', 'port': 8765},
+            ):
+                rep_locked = check_token_and_environment(ws_root, runner=gh_fail_runner, state_dir=state_dir)
+                self.assertFalse(rep_locked['host_token_configured'])
+                self.assertEqual(rep_locked['host_auth_source'], 'none')
+                self.assertIn('no oauth token found', rep_locked['gh_auth_error'])
+                self.assertTrue(any('GNOME Keyring' in w for w in rep_locked['warnings']))
+                self.assertIn('host_github_auth', [r['component'] for r in rep_locked['remediations']])
+
+                # Saving host token via token-setup --host-token clears the host auth warning
+                save_workspace_env_var(ws_root, 'ROS_HOST_GITHUB_TOKEN', 'ghp_host_fallback_token')
+                rep_stored = check_token_and_environment(ws_root, runner=gh_fail_runner, state_dir=state_dir)
+                self.assertTrue(rep_stored['host_token_configured'])
+                self.assertEqual(rep_stored['host_auth_source'], 'credentials_store:ROS_HOST_GITHUB_TOKEN')
+                self.assertNotIn('host_github_auth', [r['component'] for r in rep_stored['remediations']])
+
 
 if __name__ == '__main__':
     unittest.main()

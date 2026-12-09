@@ -808,7 +808,12 @@ def check_token_and_environment(
     LLM credentials, GitHub tokens, and global MCP config.
     """
     import platform as py_platform
-    from .gateway import get_gateway_status, get_harness_version, load_state_credentials
+    from .gateway import (
+        get_gateway_status,
+        get_harness_version,
+        load_state_credentials,
+        resolve_host_github_token,
+    )
 
     active_runner = runner or get_default_runner()
     ws_root = workspace_root.resolve()
@@ -828,29 +833,20 @@ def check_token_and_environment(
         container_token_configured = True
         container_token_mode = 'token'
 
-    # Check host token / gh auth
+    # Check host token / gh auth via unified host token resolver
     ws_env = load_workspace_env(ws_root)
     state_creds = load_state_credentials(state_dir=state_dir, workspace_root=ws_root)
-    host_token = (
-        os.environ.get('ROS_HOST_GITHUB_TOKEN')
-        or ws_env.get('ROS_HOST_GITHUB_TOKEN')
-        or state_creds.get('ROS_HOST_GITHUB_TOKEN')
-        or os.environ.get('GITHUB_TOKEN')
-        or os.environ.get('GH_TOKEN')
+    host_token, host_auth_diag = resolve_host_github_token(
+        workspace_root=ws_root,
+        state_dir=state_dir,
+        runner=active_runner,
+        always_probe_gh_cli=True,
     )
-    gh_cli_token = None
-    if active_runner.which('gh'):
-        try:
-            res = active_runner.run(
-                ['gh', 'auth', 'token'],
-                timeout=5,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                gh_cli_token = res.stdout.strip()
-        except Exception:
-            pass
+    gh_cli_token = host_auth_diag.get('gh_cli_token')
+    gh_auth_error = host_auth_diag.get('gh_auth_error')
+    host_auth_source = host_auth_diag.get('source', 'none')
 
-    host_token_configured = bool(host_token or gh_cli_token)
+    host_token_configured = bool(host_token)
     token_matches_host_gh = bool(
         container_token_mode == 'token'
         and gh_cli_token
@@ -1140,6 +1136,32 @@ def check_token_and_environment(
             "for ROS_CONTAINER_GITHUB_TOKEN."
         )
 
+    if not host_token_configured:
+        host_tok_cmd = f"ros-maintainer-harness -w {ws_root} token-setup --host-token <TOKEN>"
+        if gh_auth_error:
+            warnings.append(
+                f"Host GitHub authentication is unavailable (`gh auth token` failed: {gh_auth_error}). "
+                "After a Linux reboot, GNOME Keyring / Secret Service may be locked; unlock your keyring, "
+                "run `gh auth login`, or configure a stored host token."
+            )
+        else:
+            warnings.append(
+                "No host GitHub authentication detected (required for `ci launch`, `create-pr --api`, and `edit-pr`)."
+            )
+        recommendations.append(
+            f"Run `gh auth login` (or unlock your desktop keyring after a reboot), or save a host token with "
+            f"`{host_tok_cmd}`."
+        )
+        remediations.append({
+            'component': 'host_github_auth',
+            'issue': (
+                f"Host GitHub auth unavailable (`gh auth token` failed: {gh_auth_error})."
+                if gh_auth_error
+                else 'No host GitHub authentication detected.'
+            ),
+            'fix_command': host_tok_cmd,
+        })
+
     if not gw_running:
         _add_remediation(
             'gateway_service',
@@ -1232,6 +1254,8 @@ def check_token_and_environment(
         'container_token_configured': container_token_configured,
         'container_token_mode': container_token_mode,
         'host_token_configured': host_token_configured,
+        'host_auth_source': host_auth_source,
+        'gh_auth_error': gh_auth_error,
         'token_matches_host_gh_warning': token_matches_host_gh,
         'global_mcp_configured': global_mcp_configured,
         'engine': engine_report,

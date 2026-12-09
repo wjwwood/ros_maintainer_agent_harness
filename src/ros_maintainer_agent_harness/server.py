@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextvars
 from datetime import datetime, timezone
 import functools
 import inspect
@@ -585,7 +586,11 @@ def perform_launch_jenkins_ci(
     policy = workspace.get_policy()
     approval_mgr = approval_mgr or ApprovalManager(workspace.audit_dir / 'approvals.json')
     ci_tracker = ci_tracker or CITracker(workspace.audit_dir / 'ci_runs.json')
-    jenkins_mgr = JenkinsManager(ci_server=policy.jenkins_ci.ci_server, tracker=ci_tracker)
+    jenkins_mgr = JenkinsManager(
+        ci_server=policy.jenkins_ci.ci_server,
+        tracker=ci_tracker,
+        workspace_root=workspace.root,
+    )
 
     in_test_harness = bool(os.environ.get('PYTEST_CURRENT_TEST')) or 'unittest' in sys.modules
     if not dry_run and not in_test_harness:
@@ -688,7 +693,11 @@ def perform_find_restarted_ci(
     policy = workspace.get_policy()
     ci_tracker = ci_tracker or CITracker(workspace.audit_dir / 'ci_runs.json')
 
-    jenkins_mgr = JenkinsManager(ci_server=policy.jenkins_ci.ci_server, tracker=ci_tracker)
+    jenkins_mgr = JenkinsManager(
+        ci_server=policy.jenkins_ci.ci_server,
+        tracker=ci_tracker,
+        workspace_root=workspace.root,
+    )
     res = jenkins_mgr.find_restarted_ci(
         pr_or_comment_url=pr_or_comment_url,
         update_comment=update_comment,
@@ -769,33 +778,18 @@ def check_pr_body_template(repo: str, body: str) -> List[str]:
     return warnings
 
 
-def _resolve_host_github_token() -> str:
+_ACTIVE_WORKSPACE_ROOT: contextvars.ContextVar[Optional[Path]] = contextvars.ContextVar(
+    'rmah_active_workspace_root', default=None
+)
+
+
+def _resolve_host_github_token(workspace_root: Optional[Path] = None) -> str:
     """Resolve a host GitHub token for creating or editing Pull Requests."""
-    import os
-    import subprocess
+    from .gateway import resolve_host_github_token
 
-    token = (
-        os.environ.get('ROS_HOST_GITHUB_TOKEN')
-        or os.environ.get('ROS_CI_GITHUB_TOKEN')
-        or os.environ.get('GITHUB_ACCESS_TOKEN')
-        or os.environ.get('GITHUB_TOKEN')
-        or os.environ.get('GH_TOKEN')
-        or ''
-    ).strip()
-
-    if not token:
-        try:
-            res = subprocess.run(
-                ['gh', 'auth', 'token'],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                token = res.stdout.strip()
-        except Exception:
-            pass
-    return token
+    ws_root = workspace_root if workspace_root is not None else _ACTIVE_WORKSPACE_ROOT.get()
+    token, _ = resolve_host_github_token(workspace_root=ws_root)
+    return token or ''
 
 
 def _execute_github_create_pr(
@@ -1218,13 +1212,17 @@ def perform_create_pull_request(
         pr_number = 9999
         pr_html_url = f"https://github.com/{repo}/pull/{pr_number}"
     else:
-        gh_res = _execute_github_create_pr(
-            repo=repo,
-            title=title,
-            body=body,
-            head=head,
-            base=base,
-        )
+        ws_tok = _ACTIVE_WORKSPACE_ROOT.set(workspace.root)
+        try:
+            gh_res = _execute_github_create_pr(
+                repo=repo,
+                title=title,
+                body=body,
+                head=head,
+                base=base,
+            )
+        finally:
+            _ACTIVE_WORKSPACE_ROOT.reset(ws_tok)
         if not gh_res.get('success'):
             err = gh_res.get('error', 'Failed to create Pull Request on GitHub')
             timeline.log_action(
@@ -1409,12 +1407,16 @@ def perform_edit_pull_request(
 
     pr_html_url = f"https://github.com/{repo}/pull/{pr_number}"
     if not dry_run:
-        gh_res = _execute_github_edit_pr(
-            repo=repo,
-            pr_number=pr_number,
-            title=title,
-            body=body,
-        )
+        ws_tok = _ACTIVE_WORKSPACE_ROOT.set(workspace.root)
+        try:
+            gh_res = _execute_github_edit_pr(
+                repo=repo,
+                pr_number=pr_number,
+                title=title,
+                body=body,
+            )
+        finally:
+            _ACTIVE_WORKSPACE_ROOT.reset(ws_tok)
         if not gh_res.get('success'):
             err = gh_res.get('error', 'Failed to edit Pull Request on GitHub')
             timeline.log_action(
@@ -1727,7 +1729,11 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
     ci_tracker = CITracker(workspace.audit_dir / 'ci_runs.json')
     session_mgr = SessionManager(workspace)
     policy = workspace.get_policy()
-    jenkins_mgr = JenkinsManager(ci_server=policy.jenkins_ci.ci_server, tracker=ci_tracker)
+    jenkins_mgr = JenkinsManager(
+        ci_server=policy.jenkins_ci.ci_server,
+        tracker=ci_tracker,
+        workspace_root=workspace.root,
+    )
 
     orig_server_tool = server.tool
 
@@ -3381,7 +3387,11 @@ def run_server(
     if enable_ci_monitor:
         ci_tracker = CITracker(workspace.audit_dir / 'ci_runs.json')
         policy = workspace.get_policy()
-        jenkins_mgr = JenkinsManager(ci_server=policy.jenkins_ci.ci_server, tracker=ci_tracker)
+        jenkins_mgr = JenkinsManager(
+            ci_server=policy.jenkins_ci.ci_server,
+            tracker=ci_tracker,
+            workspace_root=workspace.root,
+        )
         monitor_service = CIMonitorService(
             tracker=ci_tracker,
             jenkins_mgr=jenkins_mgr,
