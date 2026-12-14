@@ -1567,6 +1567,139 @@ class TestCI(unittest.TestCase):
                 self.assertFalse(post_kw.get('allow_redirects', True))
                 self.assertEqual(post_kw.get('headers', {}).get('Jenkins-Crumb'), 'crumb-xyz')
 
+    def test_fetch_test_report_reads_pass_count_and_child_reports(self):
+        mgr = JenkinsManager(ci_server='https://ci.ros2.org')
+
+        freestyle_resp = MagicMock()
+        freestyle_resp.status_code = 200
+        freestyle_resp.json.return_value = {
+            '_class': 'hudson.tasks.junit.TestResult',
+            'empty': False,
+            'failCount': 0,
+            'passCount': 1858,
+            'skipCount': 6,
+            'suites': [],
+        }
+        with patch.object(mgr.session, 'get', return_value=freestyle_resp):
+            rep = mgr.fetch_test_report('https://ci.ros2.org/job/ci_linux-aarch64/24695/')
+            self.assertTrue(rep['success'])
+            self.assertEqual(rep['passed'], 1858)
+            self.assertEqual(rep['failed'], 0)
+            self.assertEqual(rep['skipped'], 6)
+            self.assertEqual(rep['total'], 1864)
+
+        matrix_resp = MagicMock()
+        matrix_resp.status_code = 200
+        matrix_resp.json.return_value = {
+            'failCount': 1,
+            'skipCount': 2,
+            'childReports': [
+                {'result': {'passCount': 10, 'failCount': 1, 'skipCount': 0, 'suites': []}},
+                {'result': {'totalCount': 20, 'failCount': 0, 'skipCount': 2, 'suites': []}},
+            ],
+        }
+        with patch.object(mgr.session, 'get', return_value=matrix_resp):
+            rep_matrix = mgr.fetch_test_report('https://ci.ros2.org/job/ci_matrix/42/')
+            self.assertTrue(rep_matrix['success'])
+            self.assertEqual(rep_matrix['passed'], 28)
+            self.assertEqual(rep_matrix['failed'], 1)
+            self.assertEqual(rep_matrix['skipped'], 2)
+            self.assertEqual(rep_matrix['total'], 31)
+
+    def test_fetch_warnings_report_extracts_warnings_ng_diagnostics(self):
+        mgr = JenkinsManager(ci_server='https://ci.ros2.org')
+        base = 'https://ci.ros2.org/job/ci_linux-aarch64/24695'
+
+        def fake_get(url, **kwargs):
+            resp = MagicMock()
+            if url in (f'{base}/gcc/api/json', f'{base}/clang/api/json'):
+                resp.status_code = 200
+                resp.json.return_value = {
+                    'totalSize': 1,
+                    'newSize': 0,
+                    'fixedSize': 0,
+                    'qualityGates': {
+                        'overallResult': 'WARNING',
+                        'resultItems': [{'qualityGate': 'Total (any severity)', 'result': 'UNSTABLE'}],
+                    },
+                }
+            elif url in (f'{base}/gcc/all/api/json', f'{base}/clang/all/api/json'):
+                resp.status_code = 200
+                resp.json.return_value = {
+                    'size': 1,
+                    'issues': [{
+                        'fileName': 'ws/src/eclipse-cyclonedds/cyclonedds/src/tools/_confgen/_confgen.c',
+                        'lineStart': 304,
+                        'severity': 'NORMAL',
+                        'category': 'discarded-qualifiers',
+                        'message': "assignment discards 'const' qualifier from pointer target type",
+                    }],
+                }
+            elif url in (f'{base}/cmake/api/json', f'{base}/clang-tidy/api/json'):
+                resp.status_code = 200
+                resp.json.return_value = {
+                    'totalSize': 0,
+                    'newSize': 0,
+                    'fixedSize': 0,
+                    'qualityGates': {'overallResult': 'SUCCESS', 'resultItems': []},
+                }
+            else:
+                resp.status_code = 404
+            return resp
+
+        with patch.object(mgr.session, 'get', side_effect=fake_get):
+            rep = mgr.fetch_warnings_report(base)
+
+        self.assertTrue(rep['success'])
+        self.assertEqual(rep['total_warnings'], 2)
+        self.assertEqual([a['id'] for a in rep['analyzers']], ['gcc', 'clang'])
+        self.assertEqual(rep['analyzers'][0]['issues'][0]['line'], 304)
+        self.assertEqual(rep['analyzers'][0]['issues'][0]['category'], 'discarded-qualifiers')
+
+    def test_fetch_console_excerpt_filters_runtime_noise_and_supports_tail(self):
+        from ros_maintainer_agent_harness.cli import parse_args
+
+        mgr = JenkinsManager(ci_server='https://ci.ros2.org')
+        console_lines = [
+            f"{i}: [ERROR] [173420000{i}.123] [rosbag2_mock_player]: error: expected simulated test error"
+            for i in range(1, 25)
+        ] + [
+            "[Clang-Tidy] Evaluating quality gates",
+            "[Clang-Tidy] -> All quality gates have been passed",
+            "Build step 'Record compiler warnings and static analysis results' changed build result to UNSTABLE",
+            "INFO: Setting the build status to SUCCESS",
+            "Finished: UNSTABLE",
+        ]
+        mock_resp = MagicMock(status_code=200, text='\n'.join(console_lines))
+
+        with patch.object(mgr.session, 'get', return_value=mock_resp):
+            excerpt = mgr.fetch_console_excerpt(
+                'https://ci.ros2.org/job/ci_linux-aarch64/24695/',
+                max_lines=10,
+            )
+            tail = mgr.fetch_console_excerpt(
+                'https://ci.ros2.org/job/ci_linux-aarch64/24695/',
+                max_lines=3,
+                tail=True,
+            )
+
+        self.assertNotIn('rosbag2_mock_player', excerpt)
+        self.assertIn("changed build result to UNSTABLE", excerpt)
+        self.assertIn("Finished: UNSTABLE", excerpt)
+        self.assertEqual(
+            tail.splitlines(),
+            [
+                "Build step 'Record compiler warnings and static analysis results' changed build result to UNSTABLE",
+                "INFO: Setting the build status to SUCCESS",
+                "Finished: UNSTABLE",
+            ],
+        )
+        parsed = parse_args([
+            'ci', 'summary', 'https://ci.ros2.org/job/ci_linux-aarch64/24695/', '--tail', '--max-lines', '40',
+        ])
+        self.assertTrue(parsed.tail)
+        self.assertEqual(parsed.max_lines, 40)
+
 
 if __name__ == '__main__':
     unittest.main()

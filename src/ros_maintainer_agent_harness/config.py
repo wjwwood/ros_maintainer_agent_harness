@@ -33,7 +33,10 @@ DEFAULT_ALLOWED_BRANCH_PATTERNS = [
 
 DEFAULT_ALLOWED_REPOSITORIES = [
     'ros2/*',
+    'ament/*',
+    'ros/*',
     'ros-tooling/*',
+    'ros-infrastructure/*',
 ]
 
 
@@ -159,7 +162,7 @@ class HarnessPolicy:
         org = parts[0].lower()
         if self.github_username and org == self.github_username.lower():
             return False
-        if org in ('ros2', 'ros-tooling', 'ament', 'ros', 'osrf'):
+        if org in ('ros2', 'ros-tooling', 'ament', 'ros', 'osrf', 'ros-infrastructure'):
             return False
         return True
 
@@ -521,7 +524,10 @@ policies:
       - '^(main|master|rolling|jazzy|iron|humble|galactic|foxy|kilted|lyrical|noetic)$'
     allowed_repositories:
       - 'ros2/*'
+      - 'ament/*'
+      - 'ros/*'
       - 'ros-tooling/*'
+      - 'ros-infrastructure/*'
     require_approval_for_external_forks: true
     require_force_with_lease: true
 

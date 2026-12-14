@@ -14,8 +14,10 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -737,7 +739,10 @@ class TestMCPServer(unittest.TestCase):
             'ros_maintainer_agent_harness.server._find_bloom_release_executable',
             return_value='/usr/bin/bloom-release',
         ):
-            with patch('subprocess.run', return_value=mock_proc):
+            with patch(
+                'ros_maintainer_agent_harness.server.execute_bloom_release',
+                return_value=(0, mock_proc.stdout),
+            ):
                 bloom_ok = self._call('run_bloom_release', {
                     'session_id': 'pr-launch-release',
                     'repository': 'launch',
@@ -798,7 +803,10 @@ class TestMCPServer(unittest.TestCase):
             'ros_maintainer_agent_harness.server._find_bloom_release_executable',
             return_value='/usr/bin/bloom-release',
         ):
-            with patch('subprocess.run', return_value=mock_proc):
+            with patch(
+                'ros_maintainer_agent_harness.server.execute_bloom_release',
+                return_value=(0, mock_proc.stdout),
+            ):
                 self.assertEqual(handle_release(rel_bloom_args), 0)
 
     def test_approval_ticket_binding_and_single_use_and_audit_chain(self):
@@ -1018,6 +1026,9 @@ class TestMCPServer(unittest.TestCase):
             'ros_maintainer_agent_harness.ci.JenkinsManager.fetch_test_report',
             return_value={'success': False},
         ), patch(
+            'ros_maintainer_agent_harness.ci.JenkinsManager.fetch_warnings_report',
+            return_value={'success': True, 'total_warnings': 0, 'analyzers': []},
+        ), patch(
             'ros_maintainer_agent_harness.ci.JenkinsManager.fetch_console_excerpt',
             return_value='colcon build: Duplicate package names not supported',
         ):
@@ -1027,6 +1038,201 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(summary['status'], 'FAILURE')
         self.assertEqual(tracker.get_run('31039').status, 'FAILURE')
         self.assertEqual(tracker.get_active_runs_count('ros2/rosidl#1013'), 0)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX PTY test')
+    def test_execute_bloom_release_pty_handles_tcflush_and_maybe_continue_defaults(self):
+        from ros_maintainer_agent_harness.git_ops import execute_bloom_release
+
+        child_code = (
+            "import sys, termios\n"
+            "termios.tcflush(sys.stdin, termios.TCIFLUSH)\n"
+            "print(\"Your track's 'actions' configuration is not the same as the default.\")\n"
+            "print('Should it be updated to the default setting?')\n"
+            "sys.stdout.flush()\n"
+            "ans1 = input('\\x1b[1mContinue \\x1b[33m[y/N]? \\x1b[0m')\n"
+            "termios.tcflush(sys.stdin, termios.TCIFLUSH)\n"
+            "ans2 = input('\\x1b[1mContinue \\x1b[33m[Y/n]? \\x1b[0m')\n"
+            "print(f'ANSWERS:{ans1!r}:{ans2!r}')\n"
+            "print('Pull request opened at: https://github.com/ros/rosdistro/pull/99999')\n"
+        )
+        rc, out = execute_bloom_release(
+            [sys.executable, '-c', child_code],
+            env=dict(os.environ),
+            non_interactive=True,
+            timeout=15,
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ANSWERS:'':''", out)
+        self.assertNotIn('\r', out)
+        self.assertIn('https://github.com/ros/rosdistro/pull/99999', out)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX PTY test')
+    def test_execute_bloom_release_pty_declines_force_push_and_aborts_credentials(self):
+        from ros_maintainer_agent_harness.git_ops import execute_bloom_release
+
+        force_code = (
+            "import sys, termios\n"
+            "termios.tcflush(sys.stdin, termios.TCIFLUSH)\n"
+            "print(\"Pushing changes failed, would you like to add '--force' to 'git push --all'?\")\n"
+            "sys.stdout.flush()\n"
+            "ans = input('Continue [Y/n]? ')\n"
+            "print(f'FORCE_ANS:{ans!r}')\n"
+        )
+        rc_force, out_force = execute_bloom_release(
+            [sys.executable, '-c', force_code],
+            env=dict(os.environ),
+            non_interactive=True,
+            timeout=15,
+        )
+        self.assertEqual(rc_force, 0, out_force)
+        self.assertIn("FORCE_ANS:'n'", out_force)
+
+        cred_code = (
+            "import sys, time\n"
+            "sys.stdout.write(\"Enter passphrase for key '/tmp/id_ed25519': \")\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(10)\n"
+        )
+        rc_cred, out_cred = execute_bloom_release(
+            [sys.executable, '-c', cred_code],
+            env=dict(os.environ),
+            non_interactive=True,
+            timeout=15,
+        )
+        self.assertNotEqual(rc_cred, 0)
+        self.assertIn('Aborted unexpected interactive credential prompt', out_cred)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX PTY test')
+    def test_execute_bloom_release_pty_timeout_preserves_output_and_kills_process_group(self):
+        import time
+        from ros_maintainer_agent_harness.git_ops import execute_bloom_release
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            pid_file = Path(tmp_dir) / 'grandchild.pid'
+            child_code = (
+                "import pathlib, subprocess, sys, time\n"
+                "print('STEP_1_PROGRESS', flush=True)\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+                "print('STEP_2_WAITING', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            with self.assertRaises(subprocess.TimeoutExpired) as ctx:
+                execute_bloom_release(
+                    [sys.executable, '-c', child_code],
+                    env=dict(os.environ),
+                    non_interactive=True,
+                    timeout=2,
+                    idle_timeout=None,
+                )
+            partial = ctx.exception.output or ''
+            self.assertIn('STEP_1_PROGRESS', partial)
+            self.assertIn('STEP_2_WAITING', partial)
+
+            gc_pid = int(pid_file.read_text(encoding='utf-8').strip())
+            alive = True
+            for _ in range(20):
+                try:
+                    os.kill(gc_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                except PermissionError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f'Grandchild PID {gc_pid} survived timeout cleanup')
+
+        idle_code = (
+            "import time\n"
+            "print('IDLE_START', flush=True)\n"
+            "time.sleep(10)\n"
+        )
+        with self.assertRaises(subprocess.TimeoutExpired) as idle_ctx:
+            execute_bloom_release(
+                [sys.executable, '-c', idle_code],
+                env=dict(os.environ),
+                non_interactive=True,
+                timeout=15,
+                idle_timeout=1,
+            )
+        idle_out = idle_ctx.exception.output or ''
+        self.assertIn('IDLE_START', idle_out)
+        self.assertIn('idle timeout', idle_out.lower())
+
+    def test_run_bloom_release_timeout_redacts_and_surfaces_partial_output(self):
+        from ros_maintainer_agent_harness.approval import ApprovalManager
+        from ros_maintainer_agent_harness.cli import parse_args
+
+        parsed = parse_args([
+            'release', 'bloom', 'ament_lint',
+            '-s', 'session-bloom-timeout',
+            '--rosdistro', 'humble',
+            '--timeout', '2400',
+            '-m', 'Release ament_lint',
+        ])
+        self.assertEqual(parsed.timeout_seconds, 2400)
+
+        self._call('create_session', {
+            'session_id': 'session-bloom-timeout',
+            'topic': 'Bloom timeout test',
+            'distro': 'humble',
+        })
+        pending = self._call('run_bloom_release', {
+            'session_id': 'session-bloom-timeout',
+            'repository': 'ament_lint',
+            'rosdistro': 'humble',
+            'reason': 'Release ament_lint',
+        })
+        ticket_id = pending['ticket_id']
+        self._call('respond_approval_request', {
+            'ticket_id': ticket_id,
+            'approve': True,
+            'maintainer': 'wjwwood',
+        })
+
+        fake_tok = 'gho_' + ('b1c2d3e4f5' * 3)
+        partial_text = (
+            f'==> git fetch https://{fake_tok}:x-oauth-basic@github.com/ros/rosdistro.git\n'
+            'Generating package 12/31\n'
+        )
+        with patch(
+            'ros_maintainer_agent_harness.server._find_bloom_release_executable',
+            return_value='/usr/bin/bloom-release',
+        ), patch(
+            'ros_maintainer_agent_harness.server.execute_bloom_release',
+            side_effect=subprocess.TimeoutExpired(['bloom-release'], 120, output=partial_text),
+        ):
+            res = self._call('run_bloom_release', {
+                'session_id': 'session-bloom-timeout',
+                'repository': 'ament_lint',
+                'rosdistro': 'humble',
+                'reason': 'Release ament_lint',
+                'approval_ticket_id': ticket_id,
+                'timeout_seconds': 120,
+            })
+
+        self.assertFalse(res['success'])
+        self.assertEqual(res['status'], 'FAILED')
+        self.assertEqual(res['timeout_seconds'], 120)
+        self.assertIn('120', res['error'])
+        self.assertIn('Generating package 12/31', res['output'])
+        self.assertNotIn(fake_tok, res['output'])
+        self.assertIn('https://***:***@github.com/ros/rosdistro.git', res['output'])
+
+        # Approval ticket must remain APPROVED and unconsumed on timeout
+        mgr = ApprovalManager(self.workspace.audit_dir / 'approvals.json')
+        req = mgr.get_request(ticket_id)
+        self.assertIsNotNone(req)
+        self.assertEqual(req.status, 'APPROVED')
+        self.assertIsNone(req.consumed_at)
+
+        records = read_audit_records(self.workspace.audit_log_path)
+        bloom_fails = [r for r in records if r.get('action') == 'bloom_release' and r.get('status') == 'FAILED']
+        self.assertTrue(bloom_fails)
+        last_details = bloom_fails[-1].get('details', {})
+        self.assertIn('Generating package 12/31', last_details.get('output_tail', ''))
+        self.assertNotIn(fake_tok, last_details.get('output_tail', ''))
 
 
 if __name__ == '__main__':
