@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .approval import ApprovalManager
 from .audit import format_audit_record, read_audit_records
@@ -1466,6 +1466,42 @@ def handle_approval(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_warnings_report(warnings_report: Dict[str, Any]) -> None:
+    """Print Warnings-NG analyzer counts and deduplicated top issues."""
+    analyzers = warnings_report.get('analyzers') or []
+    if not warnings_report.get('success') or not analyzers:
+        return
+    print("\nWarnings & Static Analysis:")
+    dedup_issues: Dict[Tuple[str, Any, str, str], Dict[str, Any]] = {}
+    for entry in analyzers:
+        slug = entry.get('id', 'unknown')
+        total_sz = entry.get('total_size', 0)
+        new_sz = entry.get('new_size', 0)
+        qgates = entry.get('quality_gates') or {}
+        gate_str = qgates.get('overallResult') or 'INFO'
+        print(f"  - {slug}: total={total_sz}, new={new_sz} (quality gate: {gate_str})")
+        for issue in entry.get('issues') or []:
+            first_line = str(issue.get('message') or '').splitlines()[0] if issue.get('message') else ''
+            key = (
+                str(issue.get('file') or ''),
+                issue.get('line') or 0,
+                str(issue.get('category') or ''),
+                first_line,
+            )
+            if key not in dedup_issues:
+                dedup_issues[key] = {'analyzers': [slug], 'issue': issue, 'first_line': first_line}
+            elif slug not in dedup_issues[key]['analyzers']:
+                dedup_issues[key]['analyzers'].append(slug)
+    for item in list(dedup_issues.values())[:15]:
+        iss = item['issue']
+        loc = iss.get('file') or '<unknown>'
+        if iss.get('line'):
+            loc = f"{loc}:{iss['line']}"
+        cat = f" [{iss['category']}]" if iss.get('category') else ''
+        origins = ', '.join(item['analyzers'])
+        print(f"    * {loc}{cat} ({origins}): {item['first_line']}")
+
+
 def handle_ci(args: argparse.Namespace) -> int:
     CITracker = _lazy('CITracker')
     JenkinsManager = _lazy('JenkinsManager')
@@ -1554,6 +1590,8 @@ def handle_ci(args: argparse.Namespace) -> int:
                     print(f"  ❌ {f.get('class_name')}.{f.get('name')}")
                     if f.get('error_details'):
                         print(f"     Details: {f['error_details'][:150]}")
+        if res.get('status') in ('UNSTABLE', 'FAILURE'):
+            _print_warnings_report(jenkins_mgr.fetch_warnings_report(target_url))
         return 0
 
     elif args.ci_action == 'summary':
@@ -1571,8 +1609,19 @@ def handle_ci(args: argparse.Namespace) -> int:
         test_report = jenkins_mgr.fetch_test_report(target_url)
         status = build_info.get('status', 'UNKNOWN')
 
+        warnings_report = None
+        if status in ('UNSTABLE', 'FAILURE'):
+            warnings_report = jenkins_mgr.fetch_warnings_report(target_url)
+
         excerpt = None
-        if status in ('FAILURE', 'UNSTABLE', 'ABORTED'):
+        tail_requested = bool(getattr(args, 'tail', False))
+        if tail_requested:
+            excerpt = jenkins_mgr.fetch_console_excerpt(
+                target_url,
+                max_lines=args.max_lines,
+                tail=True,
+            )
+        elif status in ('FAILURE', 'UNSTABLE', 'ABORTED'):
             excerpt = jenkins_mgr.fetch_console_excerpt(target_url, max_lines=args.max_lines)
 
         if run and build_info.get('success') and status and status != 'UNKNOWN':
@@ -1593,12 +1642,17 @@ def handle_ci(args: argparse.Namespace) -> int:
             pas = test_report.get('passed', 0)
             tot = test_report.get('total', 0)
             fai = test_report.get('failed', 0)
-            print(f"Tests: Passed: {pas} / Total: {tot} (Failed: {fai})")
+            skp = test_report.get('skipped', 0)
+            print(f"Tests: Passed: {pas} / Total: {tot} (Failed: {fai}, Skipped: {skp})")
             for f in test_report.get('failures', [])[:10]:
                 print(f"  ❌ {f.get('name')}: {f.get('error_details', '')[:100]}")
 
+        if warnings_report:
+            _print_warnings_report(warnings_report)
+
         if excerpt is not None:
-            print("\n--- Console Log Excerpt ---")
+            header = 'Console Log Tail' if tail_requested else 'Console Log Excerpt'
+            print(f"\n--- {header} ---")
             print(excerpt)
         return 0
 
@@ -2658,6 +2712,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     ci_summary.add_argument('target', type=str, help='Jenkins job URL, build number, or PR shorthand')
     ci_summary.add_argument('--max-lines', type=int, default=50, help='Max lines of error log excerpt')
+    ci_summary.add_argument(
+        '--tail',
+        action='store_true',
+        default=False,
+        help='Return the raw last lines of console output instead of filtering for error lines',
+    )
 
     ci_cancel = ci_subparsers.add_parser(
         'cancel', parents=[ws_parent], help='Abort a running Jenkins CI job'

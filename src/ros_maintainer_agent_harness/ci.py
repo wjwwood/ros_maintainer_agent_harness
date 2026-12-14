@@ -24,7 +24,7 @@ import re
 import threading
 import time
 import subprocess
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import requests
 import yaml
@@ -1793,21 +1793,102 @@ class JenkinsManager:
                 'error': f"Failed to connect to Jenkins: {e}",
             }
 
+    DEFAULT_WARNINGS_ANALYZERS = ('gcc', 'clang', 'cmake', 'clang-tidy', 'msbuild')
+
+    _POST_BUILD_STATUS_RE = re.compile(
+        r"(?:"
+        r"Build step ['\"].*['\"] changed build result"
+        r"|Evaluating quality gates"
+        r"|≪(?:Unstable|Failed)≫"
+        r"|-> Some quality gates have been missed"
+        r"|^Summary:\s+\d+\s+packages?\s+finished"
+        r"|^Finished:\s+(?:UNSTABLE|FAILURE|ABORTED)\b"
+        r")"
+    )
+    _NOISY_RUNTIME_LOG_RE = re.compile(
+        r"^(?:\d+:\s*)?(?:"
+        r"\[(?:ERROR|WARN|INFO|DEBUG)\]\s+\[\d+\.\d+\]"
+        r"|\[\s*(?:OK|RUN)\s*\]"
+        r"|\d+:\s*\[(?:ERROR|WARN)\]"
+        r")"
+    )
+    _BUILD_ERROR_LINE_RE = re.compile(
+        r"(?:"
+        r":\d+(?::\d+)?:\s*(?:fatal\s+)?error:"
+        r"|\berror\s+C\d+:"
+        r"|\bfatal error:"
+        r"|\bCMake Error\b"
+        r"|(?:^|\s)FAILED:"
+        r"|(?:^|\s)FAILURES!"
+        r"|Failed\s+<<<"
+        r"|Aborted\s+<<<"
+        r"|Traceback \(most recent call last\):"
+        r"|^error:"
+        r")",
+        re.IGNORECASE,
+    )
+
     def fetch_test_report(self, job_url: str, timeout: int = 15) -> Dict[str, Any]:
         """
         Fetch test summary and extract failure details from Jenkins testReport API.
         """
-        cleaned_url = job_url.rstrip('/')
+        cleaned_url = self._normalize_ci_url(job_url).rstrip('/')
         api_url = f"{cleaned_url}/testReport/api/json"
 
         try:
             resp = self._get_with_auth_retry(api_url, timeout=timeout)
             if resp.status_code == 200:
                 data = resp.json()
-                fail_count = data.get('failCount', 0)
-                skip_count = data.get('skipCount', 0)
-                total_count = data.get('totalCount', 0)
-                pass_count = max(0, total_count - fail_count - skip_count)
+                fail_count = int(data.get('failCount') or 0)
+                skip_count = int(data.get('skipCount') or 0)
+                raw_pass = data.get('passCount')
+                raw_total = data.get('totalCount')
+
+                child_reports = data.get('childReports', []) or []
+                if raw_pass is None and raw_total is None and child_reports:
+                    agg_pass = 0
+                    agg_total = 0
+                    agg_fail = 0
+                    agg_skip = 0
+                    saw_pass = False
+                    saw_total = False
+                    for child in child_reports:
+                        c_res = (child or {}).get('result') or {}
+                        c_fail = int(c_res.get('failCount') or 0)
+                        c_skip = int(c_res.get('skipCount') or 0)
+                        agg_fail += c_fail
+                        agg_skip += c_skip
+                        if c_res.get('passCount') is not None:
+                            saw_pass = True
+                            agg_pass += int(c_res.get('passCount') or 0)
+                        elif c_res.get('totalCount') is not None:
+                            saw_total = True
+                            c_tot = int(c_res.get('totalCount') or 0)
+                            agg_total += c_tot
+                            agg_pass += max(0, c_tot - c_fail - c_skip)
+                    if saw_pass or saw_total:
+                        fail_count = agg_fail or fail_count
+                        skip_count = agg_skip or skip_count
+                        pass_count = max(0, agg_pass)
+                        total_count = agg_total if (saw_total and not saw_pass) else (
+                            pass_count + fail_count + skip_count
+                        )
+                    else:
+                        pass_count = 0
+                        total_count = fail_count + skip_count
+                elif raw_pass is not None:
+                    pass_count = max(0, int(raw_pass))
+                    total_count = (
+                        max(0, int(raw_total))
+                        if raw_total is not None
+                        else (pass_count + fail_count + skip_count)
+                    )
+                elif raw_total is not None:
+                    total_count = max(0, int(raw_total))
+                    pass_count = max(0, total_count - fail_count - skip_count)
+                else:
+                    pass_count = 0
+                    total_count = fail_count + skip_count
 
                 failures = []
                 # Extract cases from suites
@@ -1824,7 +1905,7 @@ class JenkinsManager:
                             })
 
                 # Extract cases from childReports (multi-configuration / matrix builds)
-                for child in data.get('childReports', []):
+                for child in child_reports:
                     child_res = child.get('result', {})
                     for suite in child_res.get('suites', []):
                         for case in suite.get('cases', []):
@@ -1864,34 +1945,149 @@ class JenkinsManager:
         except Exception as e:
             return {'success': False, 'error': str(e)}
 
-    def fetch_console_excerpt(self, job_url: str, max_lines: int = 100, timeout: int = 20) -> str:
+    def fetch_warnings_report(
+        self,
+        job_url: str,
+        analyzers: Optional[Sequence[str]] = None,
+        max_issues_per_analyzer: int = 10,
+        timeout: int = 10,
+    ) -> Dict[str, Any]:
         """
-        Fetch and extract error lines from Jenkins console text.
+        Fetch Warnings-NG static analysis and compiler warning counts and issue details.
         """
-        cleaned_url = job_url.rstrip('/')
+        cleaned_url = self._normalize_ci_url(job_url).rstrip('/')
+        slugs = tuple(analyzers or self.DEFAULT_WARNINGS_ANALYZERS)
+        results: List[Dict[str, Any]] = []
+
+        try:
+            for slug in slugs:
+                api_url = f"{cleaned_url}/{slug}/api/json"
+                try:
+                    resp = self._get_with_auth_retry(api_url, timeout=timeout)
+                except Exception:
+                    continue
+                if resp.status_code != 200:
+                    continue
+                try:
+                    data = resp.json()
+                except Exception:
+                    continue
+                if not isinstance(data, dict) or 'totalSize' not in data:
+                    continue
+
+                total_size = int(data.get('totalSize') or 0)
+                new_size = int(data.get('newSize') or 0)
+                fixed_size = int(data.get('fixedSize') or 0)
+                qgates = data.get('qualityGates') or {}
+                overall_gate = str(qgates.get('overallResult') or '').upper()
+                gate_items = qgates.get('resultItems') or []
+                gate_triggered = overall_gate in ('UNSTABLE', 'FAILURE', 'WARNING') or any(
+                    str((item or {}).get('result') or '').upper() in ('UNSTABLE', 'FAILURE', 'WARNING')
+                    for item in gate_items
+                    if isinstance(item, dict)
+                )
+
+                if total_size == 0 and not gate_triggered:
+                    continue
+
+                issues: List[Dict[str, Any]] = []
+                if total_size > 0 and max_issues_per_analyzer > 0:
+                    try:
+                        all_resp = self._get_with_auth_retry(f"{cleaned_url}/{slug}/all/api/json", timeout=timeout)
+                        if all_resp.status_code == 200:
+                            all_data = all_resp.json()
+                            raw_issues = all_data.get('issues', []) if isinstance(all_data, dict) else []
+                            for issue in raw_issues[:max_issues_per_analyzer]:
+                                if not isinstance(issue, dict):
+                                    continue
+                                issues.append({
+                                    'file': issue.get('fileName') or issue.get('baseName') or '',
+                                    'line': issue.get('lineStart') or 0,
+                                    'severity': issue.get('severity') or '',
+                                    'category': issue.get('category') or issue.get('type') or '',
+                                    'message': str(issue.get('message') or issue.get('toString') or '').strip()[:300],
+                                })
+                    except Exception:
+                        pass
+
+                results.append({
+                    'id': slug,
+                    'total_size': total_size,
+                    'new_size': new_size,
+                    'fixed_size': fixed_size,
+                    'quality_gates': qgates,
+                    'issues': issues,
+                    'url': f"{cleaned_url}/{slug}/",
+                })
+
+            return {
+                'success': True,
+                'total_warnings': sum(a['total_size'] for a in results),
+                'analyzers': results,
+            }
+        except Exception as e:
+            return {'success': False, 'total_warnings': 0, 'analyzers': [], 'error': str(e)}
+
+    def fetch_console_excerpt(
+        self,
+        job_url: str,
+        max_lines: int = 100,
+        timeout: int = 20,
+        tail: bool = False,
+    ) -> str:
+        """
+        Fetch and extract error or post-build status lines (or raw tail) from Jenkins console text.
+        """
+        cleaned_url = self._normalize_ci_url(job_url).rstrip('/')
         log_url = f"{cleaned_url}/consoleText"
 
         try:
             resp = self._get_with_auth_retry(log_url, timeout=timeout)
             if resp.status_code == 200:
                 lines = resp.text.splitlines()
-                # Scan for compiler and test error patterns
-                error_lines = []
+                if tail:
+                    return "\n".join(lines[-max_lines:])
+
+                error_lines: List[str] = []
+                status_lines: List[str] = []
                 for idx, line in enumerate(lines):
-                    if re.search(r'(?:^|\s)(error:|fatal error:|FAILED:|CMake Error|FAILURES!)', line, re.IGNORECASE):
-                        # Include 2 lines of context before and after
+                    if self._POST_BUILD_STATUS_RE.search(line):
+                        start = max(0, idx - 1)
+                        end = min(len(lines), idx + 2)
+                        status_lines.extend(
+                            ctx for ctx in lines[start:end]
+                            if not self._NOISY_RUNTIME_LOG_RE.search(ctx.strip())
+                        )
+                        continue
+                    if self._NOISY_RUNTIME_LOG_RE.search(line.strip()):
+                        continue
+                    if self._BUILD_ERROR_LINE_RE.search(line):
                         start = max(0, idx - 2)
                         end = min(len(lines), idx + 3)
-                        error_lines.extend(lines[start:end])
+                        error_lines.extend(
+                            ctx for ctx in lines[start:end]
+                            if not self._NOISY_RUNTIME_LOG_RE.search(ctx.strip())
+                        )
 
-                if error_lines:
-                    # Deduplicate and return last max_lines
+                def _dedup(seq: List[str]) -> List[str]:
                     seen = set()
-                    dedup = [x for x in error_lines if not (x in seen or seen.add(x))]
-                    return "\n".join(dedup[-max_lines:])
-                else:
-                    # Return tail of console output
-                    return "\n".join(lines[-max_lines:])
+                    return [x for x in seq if not (x in seen or seen.add(x))]
+
+                dedup_errors = _dedup(error_lines)
+                dedup_status = _dedup(status_lines)
+
+                if dedup_errors or dedup_status:
+                    if dedup_status and dedup_errors:
+                        status_budget = min(len(dedup_status), max(15, max_lines // 2))
+                        err_budget = max(0, max_lines - status_budget)
+                        chosen_errors = dedup_errors[-err_budget:] if err_budget else []
+                        chosen_status = dedup_status[-status_budget:]
+                        combined = _dedup(chosen_errors + chosen_status)
+                        return "\n".join(combined[-max_lines:])
+                    if dedup_status:
+                        return "\n".join(dedup_status[-max_lines:])
+                    return "\n".join(dedup_errors[-max_lines:])
+                return "\n".join(lines[-max_lines:])
             return f"[Console text unavailable: HTTP {resp.status_code}]"
         except Exception as e:
             return f"[Console text unavailable: {e}]"

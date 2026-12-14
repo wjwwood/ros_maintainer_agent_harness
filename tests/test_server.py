@@ -14,8 +14,10 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -737,7 +739,10 @@ class TestMCPServer(unittest.TestCase):
             'ros_maintainer_agent_harness.server._find_bloom_release_executable',
             return_value='/usr/bin/bloom-release',
         ):
-            with patch('subprocess.run', return_value=mock_proc):
+            with patch(
+                'ros_maintainer_agent_harness.server.execute_bloom_release',
+                return_value=(0, mock_proc.stdout),
+            ):
                 bloom_ok = self._call('run_bloom_release', {
                     'session_id': 'pr-launch-release',
                     'repository': 'launch',
@@ -798,7 +803,10 @@ class TestMCPServer(unittest.TestCase):
             'ros_maintainer_agent_harness.server._find_bloom_release_executable',
             return_value='/usr/bin/bloom-release',
         ):
-            with patch('subprocess.run', return_value=mock_proc):
+            with patch(
+                'ros_maintainer_agent_harness.server.execute_bloom_release',
+                return_value=(0, mock_proc.stdout),
+            ):
                 self.assertEqual(handle_release(rel_bloom_args), 0)
 
     def test_approval_ticket_binding_and_single_use_and_audit_chain(self):
@@ -1018,6 +1026,9 @@ class TestMCPServer(unittest.TestCase):
             'ros_maintainer_agent_harness.ci.JenkinsManager.fetch_test_report',
             return_value={'success': False},
         ), patch(
+            'ros_maintainer_agent_harness.ci.JenkinsManager.fetch_warnings_report',
+            return_value={'success': True, 'total_warnings': 0, 'analyzers': []},
+        ), patch(
             'ros_maintainer_agent_harness.ci.JenkinsManager.fetch_console_excerpt',
             return_value='colcon build: Duplicate package names not supported',
         ):
@@ -1027,6 +1038,69 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(summary['status'], 'FAILURE')
         self.assertEqual(tracker.get_run('31039').status, 'FAILURE')
         self.assertEqual(tracker.get_active_runs_count('ros2/rosidl#1013'), 0)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX PTY test')
+    def test_execute_bloom_release_pty_handles_tcflush_and_maybe_continue_defaults(self):
+        from ros_maintainer_agent_harness.git_ops import execute_bloom_release
+
+        child_code = (
+            "import sys, termios\n"
+            "termios.tcflush(sys.stdin, termios.TCIFLUSH)\n"
+            "print(\"Your track's 'actions' configuration is not the same as the default.\")\n"
+            "print('Should it be updated to the default setting?')\n"
+            "sys.stdout.flush()\n"
+            "ans1 = input('\\x1b[1mContinue \\x1b[33m[y/N]? \\x1b[0m')\n"
+            "termios.tcflush(sys.stdin, termios.TCIFLUSH)\n"
+            "ans2 = input('\\x1b[1mContinue \\x1b[33m[Y/n]? \\x1b[0m')\n"
+            "print(f'ANSWERS:{ans1!r}:{ans2!r}')\n"
+            "print('Pull request opened at: https://github.com/ros/rosdistro/pull/99999')\n"
+        )
+        rc, out = execute_bloom_release(
+            [sys.executable, '-c', child_code],
+            env=dict(os.environ),
+            non_interactive=True,
+            timeout=15,
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ANSWERS:'':''", out)
+        self.assertNotIn('\r', out)
+        self.assertIn('https://github.com/ros/rosdistro/pull/99999', out)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX PTY test')
+    def test_execute_bloom_release_pty_declines_force_push_and_aborts_credentials(self):
+        from ros_maintainer_agent_harness.git_ops import execute_bloom_release
+
+        force_code = (
+            "import sys, termios\n"
+            "termios.tcflush(sys.stdin, termios.TCIFLUSH)\n"
+            "print(\"Pushing changes failed, would you like to add '--force' to 'git push --all'?\")\n"
+            "sys.stdout.flush()\n"
+            "ans = input('Continue [Y/n]? ')\n"
+            "print(f'FORCE_ANS:{ans!r}')\n"
+        )
+        rc_force, out_force = execute_bloom_release(
+            [sys.executable, '-c', force_code],
+            env=dict(os.environ),
+            non_interactive=True,
+            timeout=15,
+        )
+        self.assertEqual(rc_force, 0, out_force)
+        self.assertIn("FORCE_ANS:'n'", out_force)
+
+        cred_code = (
+            "import sys, time\n"
+            "sys.stdout.write(\"Enter passphrase for key '/tmp/id_ed25519': \")\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(10)\n"
+        )
+        rc_cred, out_cred = execute_bloom_release(
+            [sys.executable, '-c', cred_code],
+            env=dict(os.environ),
+            non_interactive=True,
+            timeout=15,
+        )
+        self.assertNotEqual(rc_cred, 0)
+        self.assertIn('Aborted unexpected interactive credential prompt', out_cred)
 
 
 if __name__ == '__main__':

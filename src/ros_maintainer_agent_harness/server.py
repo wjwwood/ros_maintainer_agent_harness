@@ -64,6 +64,7 @@ from .gateway import (
     validate_gateway_bind_host,
 )
 from .git_ops import (
+    execute_bloom_release,
     execute_git_push,
     execute_release_push,
     extract_repo_full_name,
@@ -1638,13 +1639,11 @@ def perform_run_bloom_release(
     from .audit import redact_credentials
 
     try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=600,
-            stdin=subprocess.DEVNULL,
+        returncode, combined_output = execute_bloom_release(
+            cmd=cmd,
             env=bloom_env,
+            non_interactive=non_interactive,
+            timeout=600,
         )
     except subprocess.TimeoutExpired:
         err = 'bloom-release timed out after 600 seconds.'
@@ -1667,12 +1666,11 @@ def perform_run_bloom_release(
         )
         return {'success': False, 'status': 'FAILED', 'error': err}
 
-    combined_output = ((res.stdout or '') + '\n' + (res.stderr or '')).strip()
-    ansi_stripped = redact_credentials(re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', combined_output))
+    ansi_stripped = redact_credentials(re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', combined_output or ''))
     pr_matches = re.findall(r'https://github\.com/[^\s"\'\)]+/pull/\d+', ansi_stripped)
     rosdistro_pr_url = pr_matches[-1] if pr_matches else None
 
-    ok = (res.returncode == 0)
+    ok = (returncode == 0)
     if approval_ticket_id and ok and not use_pretend:
         approval_mgr.consume_ticket(approval_ticket_id)
     status_str = 'APPROVED' if ok else 'FAILED'
@@ -1701,7 +1699,7 @@ def perform_run_bloom_release(
             'track': cleaned_track,
             'pretend': use_pretend,
             'rosdistro_pr_url': rosdistro_pr_url,
-            'returncode': res.returncode,
+            'returncode': returncode,
         },
     )
 
@@ -1714,7 +1712,7 @@ def perform_run_bloom_release(
         'track': cleaned_track,
         'pretend': use_pretend,
         'rosdistro_pr_url': rosdistro_pr_url,
-        'returncode': res.returncode,
+        'returncode': returncode,
         'output': ansi_stripped,
     }
 
@@ -2469,6 +2467,7 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
     def get_ci_summary(
         job_url_or_id: str,
         max_log_lines: int = 50,
+        tail: bool = False,
     ) -> Dict[str, Any]:
         """
         Retrieve a token-efficient failure summary and log excerpt for a Jenkins CI run.
@@ -2476,6 +2475,7 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
         Args:
             job_url_or_id: Jenkins job URL or build number or PR shorthand.
             max_log_lines: Maximum number of relevant error log lines to include.
+            tail: If True, return the raw last `max_log_lines` of console output.
         """
         caller = get_active_caller()
         run = ci_tracker.get_run(job_url_or_id)
@@ -2510,8 +2510,18 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
         test_report = jenkins_mgr.fetch_test_report(target_url)
         status = build_info.get('status', 'UNKNOWN')
 
+        warnings_summary = None
+        if status in ('FAILURE', 'UNSTABLE'):
+            warnings_summary = jenkins_mgr.fetch_warnings_report(target_url)
+
         log_excerpt = None
-        if status in ('FAILURE', 'UNSTABLE', 'ABORTED'):
+        if tail:
+            log_excerpt = jenkins_mgr.fetch_console_excerpt(
+                target_url,
+                max_lines=max_log_lines,
+                tail=True,
+            )
+        elif status in ('FAILURE', 'UNSTABLE', 'ABORTED'):
             log_excerpt = jenkins_mgr.fetch_console_excerpt(target_url, max_lines=max_log_lines)
 
         if run is not None and build_info.get('success') and status and status != 'UNKNOWN':
@@ -2536,6 +2546,7 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
             'failed_tests': test_report.get('failed', 0),
             'skipped_tests': test_report.get('skipped', 0),
             'failures': failures[:20],
+            'warnings_summary': warnings_summary,
             'log_excerpt': log_excerpt,
             'artifacts': build_info.get('artifacts', []),
         }

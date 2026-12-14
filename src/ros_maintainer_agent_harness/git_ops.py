@@ -12,13 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import codecs
+import errno
 import os
 from pathlib import Path
 import re
+import selectors
 import socket
 import stat
 import subprocess
-from typing import Dict, Optional, Tuple, Union
+import time
+from typing import Dict, List, Optional, Tuple, Union
 
 
 def is_live_ssh_auth_sock(sock_path: Optional[Union[str, Path]]) -> bool:
@@ -487,3 +491,214 @@ def execute_release_push(
             res.stderr.strip() or res.stdout.strip() or "git release push failed with unknown error."
         )
         return (False, _append_ssh_auth_hint(err))
+
+
+_ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+_BLOOM_MAYBE_CONTINUE_RE = re.compile(r'\[(?:Y/n|y/N)\]\?\s*$')
+_UNEXPECTED_CREDENTIAL_PROMPT_RE = re.compile(
+    r'(?i)(?:'
+    r'enter passphrase[^\n]*:\s*$'
+    r'|password(?:\s+for[^\n]*)?:\s*$'
+    r'|username(?:\s+for[^\n]*)?:\s*$'
+    r'|github username[^\n]*:\s*$'
+    r'|enter an access token'
+    r'|continue connecting \(yes/no[^\n]*\)\?\s*$'
+    r')'
+)
+_DECLINE_PROMPT_TRIGGERS = (
+    '--force',
+    'create a new track',
+    'enter an access token',
+    'create one now',
+    'create a fork',
+    'try again',
+    'enter the address again',
+    'resolve the problem with rosdep',
+    'continue anyways',
+)
+
+
+def _strip_ansi(text: str) -> str:
+    """Strip ANSI CSI escape sequences from terminal output."""
+    return _ANSI_ESCAPE_RE.sub('', text)
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
+    """Terminate a child subprocess cleanly, escalating to SIGKILL if needed."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def execute_bloom_release(
+    cmd: List[str],
+    env: Dict[str, str],
+    non_interactive: bool = True,
+    timeout: int = 600,
+) -> Tuple[int, str]:
+    """
+    Execute ``bloom-release`` safely on the host.
+
+    When ``non_interactive`` is True on POSIX, runs inside a pseudo-terminal (PTY) so
+    ``bloom.util.flush_stdin()`` (``termios.tcflush(sys.stdin, TCIFLUSH)``) succeeds on
+    unconditional track-update checks (``bloom/commands/release.py``). Benign
+    ``maybe_continue`` prompts receive a bare newline to select bloom's computed
+    default, dangerous/interactive prompts are explicitly declined, and credential or
+    looping prompts abort immediately.
+    """
+    pty_mod = None
+    if non_interactive and os.name != 'nt':
+        try:
+            import pty as pty_mod  # type: ignore[no-redef]
+        except ImportError:
+            pty_mod = None
+
+    if not non_interactive or pty_mod is None:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
+        combined = ((res.stdout or '') + '\n' + (res.stderr or '')).strip()
+        return (res.returncode, combined)
+
+    master_fd, slave_fd = pty_mod.openpty()
+    proc: Optional[subprocess.Popen] = None
+    chunks: List[str] = []
+    decoder = codecs.getincrementaldecoder('utf-8')('replace')
+    recent_lines: List[str] = []
+    pending_line = ''
+    total_prompts = 0
+    same_prompt_count = 0
+    last_prompt_key: Optional[Tuple[str, str]] = None
+
+    try:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                close_fds=True,
+            )
+        finally:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+
+        deadline = time.monotonic() + timeout
+        with selectors.DefaultSelector() as sel:
+            sel.register(master_fd, selectors.EVENT_READ)
+            eof = False
+            while not eof:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _terminate_process(proc)
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+
+                select_timeout = min(0.2, remaining)
+                events = sel.select(timeout=select_timeout)
+                if not events:
+                    if proc.poll() is not None:
+                        # Process exited cleanly; do one final non-blocking drain check.
+                        events = sel.select(timeout=0.05)
+                        if not events:
+                            break
+                    else:
+                        continue
+
+                for _key, _mask in events:
+                    try:
+                        data = os.read(master_fd, 4096)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            eof = True
+                            break
+                        raise
+                    if not data:
+                        eof = True
+                        break
+
+                    decoded = decoder.decode(data)
+                    if not decoded:
+                        continue
+                    chunks.append(decoded)
+                    norm_chunk = decoded.replace('\r\n', '\n').replace('\r', '\n')
+                    for part in norm_chunk.splitlines(keepends=True):
+                        if part.endswith('\n'):
+                            recent_lines.append(_strip_ansi(pending_line + part[:-1]))
+                            if len(recent_lines) > 12:
+                                del recent_lines[:-12]
+                            pending_line = ''
+                        else:
+                            pending_line += part
+
+                if pending_line:
+                    clean_pending = _strip_ansi(pending_line)
+                    if _UNEXPECTED_CREDENTIAL_PROMPT_RE.search(clean_pending):
+                        _terminate_process(proc)
+                        chunks.append(
+                            f"\n[harness] Aborted unexpected interactive credential prompt: "
+                            f"{clean_pending.strip()}\n"
+                        )
+                        raw_out = ''.join(chunks) + decoder.decode(b'', final=True)
+                        return (1, raw_out.replace('\r\n', '\n').replace('\r', '\n').strip())
+
+                    if _BLOOM_MAYBE_CONTINUE_RE.search(clean_pending):
+                        prev_line = recent_lines[-1] if recent_lines else ''
+                        prompt_key = (prev_line.strip(), clean_pending.strip())
+                        if prompt_key == last_prompt_key:
+                            same_prompt_count += 1
+                        else:
+                            last_prompt_key = prompt_key
+                            same_prompt_count = 1
+                        total_prompts += 1
+
+                        if total_prompts > 50 or same_prompt_count > 3:
+                            _terminate_process(proc)
+                            chunks.append(
+                                f"\n[harness] Aborted repeated interactive prompt loop: "
+                                f"{clean_pending.strip()}\n"
+                            )
+                            raw_out = ''.join(chunks) + decoder.decode(b'', final=True)
+                            return (1, raw_out.replace('\r\n', '\n').replace('\r', '\n').strip())
+
+                        context_text = '\n'.join(recent_lines[-6:] + [clean_pending]).lower()
+                        reply = b'n\n' if any(t in context_text for t in _DECLINE_PROMPT_TRIGGERS) else b'\n'
+                        view = memoryview(reply)
+                        while view:
+                            written = os.write(master_fd, view)
+                            view = view[written:]
+                        pending_line = ''
+
+        tail = decoder.decode(b'', final=True)
+        if tail:
+            chunks.append(tail)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _terminate_process(proc)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        raw_out = ''.join(chunks).replace('\r\n', '\n').replace('\r', '\n').strip()
+        return (proc.returncode if proc.returncode is not None else 1, raw_out)
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        if proc is not None and proc.poll() is None:
+            _terminate_process(proc)

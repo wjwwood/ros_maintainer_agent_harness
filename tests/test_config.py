@@ -49,7 +49,10 @@ class TestConfig(unittest.TestCase):
 
         # Allowed repos
         self.assertTrue(policy.is_repository_allowed('ros2/rclcpp'))
+        self.assertTrue(policy.is_repository_allowed('ament/ament_lint'))
+        self.assertTrue(policy.is_repository_allowed('ros/rosdistro'))
         self.assertTrue(policy.is_repository_allowed('ros-tooling/ros-github-scripts'))
+        self.assertTrue(policy.is_repository_allowed('ros-infrastructure/bloom'))
         self.assertFalse(policy.is_repository_allowed('unrelated_org/repo'))
 
     def test_load_policy_from_file(self):
@@ -62,6 +65,9 @@ class TestConfig(unittest.TestCase):
             self.assertTrue(policy.is_branch_push_allowed('user/feature_1'))
             self.assertTrue(policy.is_branch_push_allowed('fix/quick_patch'))
             self.assertFalse(policy.is_branch_push_allowed('rolling'))
+            self.assertTrue(policy.is_repository_allowed('ament/ament_lint'))
+            self.assertTrue(policy.is_repository_allowed('ros/rosdistro'))
+            self.assertTrue(policy.is_repository_allowed('ros-infrastructure/bloom'))
 
 
 if __name__ == '__main__':
