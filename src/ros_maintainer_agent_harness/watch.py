@@ -40,6 +40,7 @@ from .auth import ensure_private_dir, get_default_state_dir
 from .ci import CITracker, JenkinsManager
 from .config import WatchPolicy
 from .devcontainer import load_session_attach_state, load_workspace_env
+from .file_lock import atomic_write_text, exclusive_file_lock
 from .gateway import get_gateway_status, is_pid_alive, load_state_credentials
 from .pr_harvester import parse_pr_reference
 from .timeline import TimelineLogger
@@ -168,26 +169,9 @@ class WatchStore:
 
     @contextmanager
     def _file_lock(self) -> Iterator[None]:
-        self.watches_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_file = self.watches_path.with_suffix('.lock')
         with self._lock:
-            fh = open(lock_file, 'a+', encoding='utf-8')
-            try:
-                try:
-                    import fcntl
-
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                except Exception:
-                    pass
+            with exclusive_file_lock(self.watches_path):
                 yield
-            finally:
-                try:
-                    import fcntl
-
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                except Exception:
-                    pass
-                fh.close()
 
     def _load_unlocked(self) -> List[WatchRecord]:
         if not self.watches_path.exists():
@@ -201,11 +185,8 @@ class WatchStore:
         return []
 
     def _save_unlocked(self, records: List[WatchRecord]) -> None:
-        self.watches_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.watches_path.with_name(f"{self.watches_path.name}.{os.getpid()}.tmp")
         payload = json.dumps([r.to_dict() for r in records], indent=2) + '\n'
-        tmp_path.write_text(payload, encoding='utf-8')
-        os.replace(tmp_path, self.watches_path)
+        atomic_write_text(self.watches_path, payload)
 
     def list_watches(
         self,
@@ -478,7 +459,11 @@ class GitHubPRPoller:
                     jmgr = self._jenkins_mgr
                     if jmgr is None:
                         policy = self.workspace.get_policy()
-                        jmgr = JenkinsManager(ci_server=policy.jenkins_ci.ci_server, tracker=self.ci_tracker)
+                        jmgr = JenkinsManager(
+                            ci_server=policy.jenkins_ci.ci_server,
+                            tracker=self.ci_tracker,
+                            workspace_root=self.workspace.root,
+                        )
                         self._jenkins_mgr = jmgr
                     info = jmgr.fetch_build_status(r.job_url, queue_item_url=r.queue_item_url)
                     if info.get('success') and info.get('status'):

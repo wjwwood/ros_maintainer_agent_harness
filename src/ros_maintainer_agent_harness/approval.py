@@ -15,10 +15,11 @@
 import dataclasses
 import datetime
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import uuid
+
+from .file_lock import atomic_write_text, exclusive_file_lock
 
 
 class ApprovalStatus:
@@ -82,12 +83,8 @@ class ApprovalManager:
             return {}
 
     def _save_requests(self, requests: Dict[str, ApprovalRequest]) -> None:
-        self.approvals_file.parent.mkdir(parents=True, exist_ok=True)
         data = {tid: req.to_dict() for tid, req in requests.items()}
-        temp_file = self.approvals_file.with_suffix(f".tmp.{os.getpid()}")
-        with open(temp_file, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2)
-        os.replace(temp_file, self.approvals_file)
+        atomic_write_text(self.approvals_file, json.dumps(data, indent=2) + '\n')
 
     def create_request(
         self,
@@ -110,13 +107,17 @@ class ApprovalManager:
             status=ApprovalStatus.PENDING,
             created_at=now,
         )
-        requests = self._load_requests()
-        requests[ticket_id] = req
-        self._save_requests(requests)
+        with exclusive_file_lock(self.approvals_file):
+            requests = self._load_requests()
+            requests[ticket_id] = req
+            self._save_requests(requests)
         return req
 
     def get_request(self, ticket_id: str) -> Optional[ApprovalRequest]:
-        requests = self._load_requests()
+        if not self.approvals_file.exists():
+            return None
+        with exclusive_file_lock(self.approvals_file):
+            requests = self._load_requests()
         return requests.get(ticket_id)
 
     def list_requests(
@@ -124,7 +125,10 @@ class ApprovalManager:
         status: Optional[str] = None,
         session_id: Optional[str] = None,
     ) -> List[ApprovalRequest]:
-        requests = self._load_requests()
+        if not self.approvals_file.exists():
+            return []
+        with exclusive_file_lock(self.approvals_file):
+            requests = self._load_requests()
         res = list(requests.values())
         if status:
             res = [r for r in res if r.status.upper() == status.upper()]
@@ -139,17 +143,18 @@ class ApprovalManager:
         comment: Optional[str] = None,
     ) -> ApprovalRequest:
         """Approve a pending approval ticket."""
-        requests = self._load_requests()
-        if ticket_id not in requests:
-            raise KeyError(f"Approval ticket '{ticket_id}' not found.")
+        with exclusive_file_lock(self.approvals_file):
+            requests = self._load_requests()
+            if ticket_id not in requests:
+                raise KeyError(f"Approval ticket '{ticket_id}' not found.")
 
-        req = requests[ticket_id]
-        req.status = ApprovalStatus.APPROVED
-        req.resolved_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        req.resolved_by = maintainer
-        req.resolution_comment = comment
-        req.consumed_at = None
-        self._save_requests(requests)
+            req = requests[ticket_id]
+            req.status = ApprovalStatus.APPROVED
+            req.resolved_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            req.resolved_by = maintainer
+            req.resolution_comment = comment
+            req.consumed_at = None
+            self._save_requests(requests)
         return req
 
     def reject_request(
@@ -159,26 +164,28 @@ class ApprovalManager:
         comment: Optional[str] = None,
     ) -> ApprovalRequest:
         """Reject a pending approval ticket."""
-        requests = self._load_requests()
-        if ticket_id not in requests:
-            raise KeyError(f"Approval ticket '{ticket_id}' not found.")
+        with exclusive_file_lock(self.approvals_file):
+            requests = self._load_requests()
+            if ticket_id not in requests:
+                raise KeyError(f"Approval ticket '{ticket_id}' not found.")
 
-        req = requests[ticket_id]
-        req.status = ApprovalStatus.REJECTED
-        req.resolved_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        req.resolved_by = maintainer
-        req.resolution_comment = comment
-        self._save_requests(requests)
+            req = requests[ticket_id]
+            req.status = ApprovalStatus.REJECTED
+            req.resolved_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            req.resolved_by = maintainer
+            req.resolution_comment = comment
+            self._save_requests(requests)
         return req
 
     def consume_ticket(self, ticket_id: str) -> Optional[ApprovalRequest]:
         """Mark an approved ticket as consumed after execution so it cannot be replayed."""
-        requests = self._load_requests()
-        req = requests.get(ticket_id)
-        if req is None:
-            return None
-        req.consumed_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        self._save_requests(requests)
+        with exclusive_file_lock(self.approvals_file):
+            requests = self._load_requests()
+            req = requests.get(ticket_id)
+            if req is None:
+                return None
+            req.consumed_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            self._save_requests(requests)
         return req
 
     def is_approved(

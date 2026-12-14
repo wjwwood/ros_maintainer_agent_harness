@@ -219,6 +219,118 @@ def find_workspace_write_credentials(workspace_root: Path) -> List[str]:
     return found
 
 
+HOST_GITHUB_TOKEN_ENV_KEYS = (
+    'ROS_CI_GITHUB_TOKEN',
+    'ROS_HOST_GITHUB_TOKEN',
+    'GITHUB_ACCESS_TOKEN',
+    'GITHUB_TOKEN',
+    'GH_TOKEN',
+)
+
+
+def _clean_token_value(raw: Optional[str]) -> Optional[str]:
+    val = (raw or '').strip()
+    if not val or val.lower() == 'none':
+        return None
+    return val
+
+
+def resolve_host_github_token(
+    workspace_root: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    runner: Optional[CommandRunner] = None,
+    always_probe_gh_cli: bool = False,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """
+    Resolve a host GitHub authentication token consistently across `doctor`, `ci launch`,
+    and host PR creation/editing.
+
+    Resolution order:
+    1. Host process environment (`ROS_CI_GITHUB_TOKEN`, `ROS_HOST_GITHUB_TOKEN`,
+       `GITHUB_ACCESS_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`).
+    2. Host state credentials (`token-setup --host-token`) and workspace `.env`.
+    3. `gh auth token` CLI fallback (capturing stderr errors such as a locked desktop keyring).
+    """
+    ws_root: Optional[Path] = None
+    if workspace_root is not None:
+        ws_root = workspace_root.resolve()
+    else:
+        env_ws = (os.environ.get('ROS_MAINTAINER_WS') or os.environ.get('ROS2_MAINTAINER_WS') or '').strip()
+        if env_ws:
+            ws_root = Path(env_ws).expanduser().resolve()
+
+    token: Optional[str] = None
+    source = 'none'
+
+    # 1. Host environment variables
+    for key in HOST_GITHUB_TOKEN_ENV_KEYS:
+        cand = _clean_token_value(os.environ.get(key))
+        if cand:
+            token = cand
+            source = f'env:{key}'
+            break
+
+    # 2. Workspace .env and host state credentials (token-setup --host-token)
+    if not token:
+        cred_sources: List[Dict[str, str]] = []
+        if ws_root is not None:
+            try:
+                cred_sources.append(load_state_credentials(state_dir=state_dir, workspace_root=ws_root))
+            except Exception:
+                pass
+            try:
+                env_file = ws_root / '.env'
+                if env_file.is_file():
+                    cred_sources.append(parse_env_file(env_file))
+            except Exception:
+                pass
+        try:
+            cred_sources.append(load_state_credentials(state_dir=state_dir, workspace_root=None))
+        except Exception:
+            pass
+
+        for mapping in cred_sources:
+            for key in HOST_GITHUB_TOKEN_ENV_KEYS:
+                cand = _clean_token_value(mapping.get(key))
+                if cand:
+                    token = cand
+                    source = f'credentials_store:{key}'
+                    break
+            if token:
+                break
+
+    # 3. `gh auth token` CLI fallback (or diagnostic probe for doctor)
+    gh_cli_available = False
+    gh_cli_token: Optional[str] = None
+    gh_auth_error: Optional[str] = None
+    if not token or always_probe_gh_cli:
+        active_runner = runner or get_default_runner()
+        if active_runner.which('gh'):
+            gh_cli_available = True
+            try:
+                res = active_runner.run(['gh', 'auth', 'token'], timeout=5)
+                if res.returncode == 0 and res.stdout.strip():
+                    gh_cli_token = res.stdout.strip()
+                    if not token:
+                        token = gh_cli_token
+                        source = 'gh_cli'
+                else:
+                    raw_err = (res.stderr or res.stdout or '').strip()
+                    if raw_err:
+                        gh_auth_error = raw_err.splitlines()[0].strip()[:240]
+                    else:
+                        gh_auth_error = f"'gh auth token' exited with code {res.returncode}."
+            except Exception as exc:
+                gh_auth_error = str(exc)[:240]
+
+    return token, {
+        'source': source,
+        'gh_cli_available': gh_cli_available,
+        'gh_cli_token': gh_cli_token,
+        'gh_auth_error': gh_auth_error,
+    }
+
+
 def validate_gateway_bind_host(host: str, allow_wide_bind: bool = False) -> Tuple[bool, str]:
     """
     Validate the launch service bind address.

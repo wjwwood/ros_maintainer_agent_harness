@@ -24,6 +24,8 @@ from pathlib import Path
 import secrets
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from .file_lock import atomic_write_text, exclusive_file_lock
+
 
 @dataclass(frozen=True)
 class CallerIdentity:
@@ -149,18 +151,8 @@ class TokenStore:
 
     def _save_records(self, records: List[Dict[str, Any]]) -> None:
         ensure_private_dir(self.state_dir)
-        tmp_file = self.tokens_file.with_suffix('.json.tmp')
         payload = {'version': 1, 'tokens': records}
-        tmp_file.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
-        try:
-            tmp_file.chmod(0o600)
-        except OSError:
-            pass
-        tmp_file.replace(self.tokens_file)
-        try:
-            self.tokens_file.chmod(0o600)
-        except OSError:
-            pass
+        atomic_write_text(self.tokens_file, json.dumps(payload, indent=2) + '\n', chmod_mode=0o600)
 
     def issue_token(
         self,
@@ -180,34 +172,35 @@ class TokenStore:
         elif session_id and role == 'session':
             role = f"session:{session_id}"
 
-        records = self._load_records()
         now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-
-        if replace_existing:
-            for rec in records:
-                if rec.get('revoked'):
-                    continue
-                same_role = (rec.get('role') == role and role in ('hub', 'admin'))
-                same_session = bool(session_id and rec.get('session_id') == session_id)
-                same_container = bool(container_name and rec.get('container_name') == container_name)
-                if same_role or same_session or same_container:
-                    rec['revoked'] = True
-                    rec['revoked_at'] = now_iso
-
         token_id = f"tok-{secrets.token_hex(4)}"
         raw_token = f"rmah_tok_{secrets.token_urlsafe(32)}"
         token_hash = _hash_token(raw_token)
 
-        records.append({
-            'token_id': token_id,
-            'token_hash': token_hash,
-            'role': role,
-            'session_id': session_id,
-            'container_name': container_name,
-            'issued_at': now_iso,
-            'revoked': False,
-        })
-        self._save_records(records)
+        with exclusive_file_lock(self.tokens_file):
+            records = self._load_records()
+
+            if replace_existing:
+                for rec in records:
+                    if rec.get('revoked'):
+                        continue
+                    same_role = (rec.get('role') == role and role in ('hub', 'admin'))
+                    same_session = bool(session_id and rec.get('session_id') == session_id)
+                    same_container = bool(container_name and rec.get('container_name') == container_name)
+                    if same_role or same_session or same_container:
+                        rec['revoked'] = True
+                        rec['revoked_at'] = now_iso
+
+            records.append({
+                'token_id': token_id,
+                'token_hash': token_hash,
+                'role': role,
+                'session_id': session_id,
+                'container_name': container_name,
+                'issued_at': now_iso,
+                'revoked': False,
+            })
+            self._save_records(records)
 
         return IssuedToken(
             token_id=token_id,
@@ -226,11 +219,13 @@ class TokenStore:
         cleaned = raw_token.strip()
         if cleaned.lower().startswith('bearer '):
             cleaned = cleaned[7:].strip()
-        if not cleaned:
+        if not cleaned or not self.tokens_file.exists():
             return None
 
         candidate_hash = _hash_token(cleaned)
-        for rec in self._load_records():
+        with exclusive_file_lock(self.tokens_file):
+            records = self._load_records()
+        for rec in records:
             if rec.get('revoked'):
                 continue
             stored_hash = str(rec.get('token_hash') or '')
@@ -247,51 +242,64 @@ class TokenStore:
         return None
 
     def revoke_token_by_id(self, token_id: str) -> bool:
-        records = self._load_records()
+        if not self.tokens_file.exists():
+            return False
         now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         changed = False
-        for rec in records:
-            if rec.get('token_id') == token_id and not rec.get('revoked'):
-                rec['revoked'] = True
-                rec['revoked_at'] = now_iso
-                changed = True
-        if changed:
-            self._save_records(records)
+        with exclusive_file_lock(self.tokens_file):
+            records = self._load_records()
+            for rec in records:
+                if rec.get('token_id') == token_id and not rec.get('revoked'):
+                    rec['revoked'] = True
+                    rec['revoked_at'] = now_iso
+                    changed = True
+            if changed:
+                self._save_records(records)
         return changed
 
     def revoke_tokens_for_session(self, session_id: str) -> int:
-        records = self._load_records()
+        if not self.tokens_file.exists():
+            return 0
         now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         count = 0
         target_role = f"session:{session_id}"
-        for rec in records:
-            if not rec.get('revoked') and (
-                rec.get('session_id') == session_id or rec.get('role') == target_role
-            ):
-                rec['revoked'] = True
-                rec['revoked_at'] = now_iso
-                count += 1
-        if count:
-            self._save_records(records)
+        with exclusive_file_lock(self.tokens_file):
+            records = self._load_records()
+            for rec in records:
+                if not rec.get('revoked') and (
+                    rec.get('session_id') == session_id or rec.get('role') == target_role
+                ):
+                    rec['revoked'] = True
+                    rec['revoked_at'] = now_iso
+                    count += 1
+            if count:
+                self._save_records(records)
         return count
 
     def revoke_tokens_for_role(self, role: str) -> int:
-        records = self._load_records()
+        if not self.tokens_file.exists():
+            return 0
         now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         count = 0
-        for rec in records:
-            if not rec.get('revoked') and rec.get('role') == role:
-                rec['revoked'] = True
-                rec['revoked_at'] = now_iso
-                count += 1
-        if count:
-            self._save_records(records)
+        with exclusive_file_lock(self.tokens_file):
+            records = self._load_records()
+            for rec in records:
+                if not rec.get('revoked') and rec.get('role') == role:
+                    rec['revoked'] = True
+                    rec['revoked_at'] = now_iso
+                    count += 1
+            if count:
+                self._save_records(records)
         return count
 
     def list_active_tokens(self) -> List[Dict[str, Any]]:
         """Return non-revoked token metadata (excluding token hashes)."""
+        if not self.tokens_file.exists():
+            return []
+        with exclusive_file_lock(self.tokens_file):
+            records = self._load_records()
         active = []
-        for rec in self._load_records():
+        for rec in records:
             if not rec.get('revoked'):
                 active.append({
                     'token_id': rec.get('token_id'),

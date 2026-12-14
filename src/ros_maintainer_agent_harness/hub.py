@@ -176,7 +176,7 @@ def get_workspace_status(
         try:
             monitor = CIMonitorService(
                 tracker=ci_tracker,
-                jenkins_mgr=JenkinsManager(tracker=ci_tracker),
+                jenkins_mgr=JenkinsManager(tracker=ci_tracker, workspace_root=workspace.root),
                 sessions_dir=workspace.sessions_dir,
                 audit_log_path=workspace.audit_log_path,
             )
