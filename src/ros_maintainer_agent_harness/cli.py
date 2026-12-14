@@ -1847,6 +1847,7 @@ def handle_release(args: argparse.Namespace) -> int:
             reason=args.reason,
             approval_ticket_id=args.approval_ticket_id,
             dry_run=args.dry_run,
+            timeout_seconds=getattr(args, 'timeout_seconds', 3600),
         )
         if getattr(args, 'json', False):
             print(json.dumps(res, indent=2))
@@ -1867,6 +1868,8 @@ def handle_release(args: argparse.Namespace) -> int:
             else:
                 err_msg = res.get('error') or res.get('output') or res.get('message')
                 print(f"❌ bloom-release {res.get('status')}: {err_msg}", file=sys.stderr)
+                if res.get('error') and res.get('output'):
+                    print(res['output'], file=sys.stderr)
         return 0 if res.get('success') else 1
 
     print("Run `ros-maintainer-harness release --help` for release commands.")
@@ -2569,6 +2572,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help='Approved ticket ID from maintainer',
     )
     rel_bloom.add_argument('--dry-run', action='store_true', help='Alias for --pretend')
+    rel_bloom.add_argument(
+        '--timeout',
+        dest='timeout_seconds',
+        type=int,
+        default=3600,
+        help='Maximum total seconds to allow bloom-release to run (default: 3600)',
+    )
     rel_bloom.add_argument('--json', action='store_true', help='Output result as JSON')
 
     # create-pr (policy-guarded PR creation)

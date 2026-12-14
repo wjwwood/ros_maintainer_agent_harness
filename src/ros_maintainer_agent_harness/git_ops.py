@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import signal
 import socket
 import stat
 import subprocess
@@ -523,10 +524,33 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub('', text)
 
 
-def _terminate_process(proc: subprocess.Popen) -> None:
-    """Terminate a child subprocess cleanly, escalating to SIGKILL if needed."""
+def _terminate_process(proc: subprocess.Popen, process_group: bool = False) -> None:
+    """Terminate a child subprocess (or its POSIX process group), escalating to SIGKILL if needed."""
     if proc.poll() is not None:
         return
+    if process_group and os.name != 'nt' and hasattr(os, 'killpg'):
+        try:
+            pgid = os.getpgid(proc.pid)
+        except Exception:
+            pgid = proc.pid
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.wait(timeout=2)
+            return
+        except Exception:
+            pass
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.wait(timeout=2)
+            return
+        except Exception:
+            pass
     try:
         proc.terminate()
         proc.wait(timeout=2)
@@ -538,11 +562,24 @@ def _terminate_process(proc: subprocess.Popen) -> None:
             pass
 
 
+DEFAULT_BLOOM_TIMEOUT_SECONDS = 3600
+DEFAULT_BLOOM_IDLE_TIMEOUT_SECONDS = 600
+
+
+def _finalize_pty_output(chunks: List[str], decoder: codecs.IncrementalDecoder) -> str:
+    """Flush incremental UTF-8 decoder and normalize PTY CR/LF line endings."""
+    tail = decoder.decode(b'', final=True)
+    if tail:
+        chunks.append(tail)
+    return ''.join(chunks).replace('\r\n', '\n').replace('\r', '\n').strip()
+
+
 def execute_bloom_release(
     cmd: List[str],
     env: Dict[str, str],
     non_interactive: bool = True,
-    timeout: int = 600,
+    timeout: int = DEFAULT_BLOOM_TIMEOUT_SECONDS,
+    idle_timeout: Optional[int] = DEFAULT_BLOOM_IDLE_TIMEOUT_SECONDS,
 ) -> Tuple[int, str]:
     """
     Execute ``bloom-release`` safely on the host.
@@ -592,6 +629,7 @@ def execute_bloom_release(
                 stderr=slave_fd,
                 env=env,
                 close_fds=True,
+                start_new_session=True,
             )
         finally:
             try:
@@ -600,14 +638,31 @@ def execute_bloom_release(
                 pass
 
         deadline = time.monotonic() + timeout
+        last_activity = time.monotonic()
         with selectors.DefaultSelector() as sel:
             sel.register(master_fd, selectors.EVENT_READ)
             eof = False
             while not eof:
-                remaining = deadline - time.monotonic()
+                now = time.monotonic()
+                remaining = deadline - now
                 if remaining <= 0:
-                    _terminate_process(proc)
-                    raise subprocess.TimeoutExpired(cmd, timeout)
+                    _terminate_process(proc, process_group=True)
+                    partial = _finalize_pty_output(chunks, decoder)
+                    raise subprocess.TimeoutExpired(cmd, timeout, output=partial)
+
+                if (
+                    idle_timeout is not None
+                    and idle_timeout > 0
+                    and (now - last_activity) >= idle_timeout
+                    and proc.poll() is None
+                ):
+                    _terminate_process(proc, process_group=True)
+                    chunks.append(
+                        f"\n[harness] bloom-release produced no output for "
+                        f"{idle_timeout} seconds (idle timeout).\n"
+                    )
+                    partial = _finalize_pty_output(chunks, decoder)
+                    raise subprocess.TimeoutExpired(cmd, idle_timeout, output=partial)
 
                 select_timeout = min(0.2, remaining)
                 events = sel.select(timeout=select_timeout)
@@ -632,6 +687,7 @@ def execute_bloom_release(
                         eof = True
                         break
 
+                    last_activity = time.monotonic()
                     decoded = decoder.decode(data)
                     if not decoded:
                         continue
@@ -649,13 +705,12 @@ def execute_bloom_release(
                 if pending_line:
                     clean_pending = _strip_ansi(pending_line)
                     if _UNEXPECTED_CREDENTIAL_PROMPT_RE.search(clean_pending):
-                        _terminate_process(proc)
+                        _terminate_process(proc, process_group=True)
                         chunks.append(
                             f"\n[harness] Aborted unexpected interactive credential prompt: "
                             f"{clean_pending.strip()}\n"
                         )
-                        raw_out = ''.join(chunks) + decoder.decode(b'', final=True)
-                        return (1, raw_out.replace('\r\n', '\n').replace('\r', '\n').strip())
+                        return (1, _finalize_pty_output(chunks, decoder))
 
                     if _BLOOM_MAYBE_CONTINUE_RE.search(clean_pending):
                         prev_line = recent_lines[-1] if recent_lines else ''
@@ -668,13 +723,12 @@ def execute_bloom_release(
                         total_prompts += 1
 
                         if total_prompts > 50 or same_prompt_count > 3:
-                            _terminate_process(proc)
+                            _terminate_process(proc, process_group=True)
                             chunks.append(
                                 f"\n[harness] Aborted repeated interactive prompt loop: "
                                 f"{clean_pending.strip()}\n"
                             )
-                            raw_out = ''.join(chunks) + decoder.decode(b'', final=True)
-                            return (1, raw_out.replace('\r\n', '\n').replace('\r', '\n').strip())
+                            return (1, _finalize_pty_output(chunks, decoder))
 
                         context_text = '\n'.join(recent_lines[-6:] + [clean_pending]).lower()
                         reply = b'n\n' if any(t in context_text for t in _DECLINE_PROMPT_TRIGGERS) else b'\n'
@@ -684,16 +738,14 @@ def execute_bloom_release(
                             view = view[written:]
                         pending_line = ''
 
-        tail = decoder.decode(b'', final=True)
-        if tail:
-            chunks.append(tail)
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            _terminate_process(proc)
-            raise subprocess.TimeoutExpired(cmd, timeout)
+            _terminate_process(proc, process_group=True)
+            partial = _finalize_pty_output(chunks, decoder)
+            raise subprocess.TimeoutExpired(cmd, timeout, output=partial)
 
-        raw_out = ''.join(chunks).replace('\r\n', '\n').replace('\r', '\n').strip()
+        raw_out = _finalize_pty_output(chunks, decoder)
         return (proc.returncode if proc.returncode is not None else 1, raw_out)
     finally:
         try:
@@ -701,4 +753,4 @@ def execute_bloom_release(
         except OSError:
             pass
         if proc is not None and proc.poll() is None:
-            _terminate_process(proc)
+            _terminate_process(proc, process_group=True)

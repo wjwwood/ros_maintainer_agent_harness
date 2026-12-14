@@ -64,6 +64,7 @@ from .gateway import (
     validate_gateway_bind_host,
 )
 from .git_ops import (
+    DEFAULT_BLOOM_TIMEOUT_SECONDS,
     execute_bloom_release,
     execute_git_push,
     execute_release_push,
@@ -1489,6 +1490,7 @@ def perform_run_bloom_release(
     approval_ticket_id: Optional[str] = None,
     dry_run: bool = False,
     approval_mgr: Optional[ApprovalManager] = None,
+    timeout_seconds: Optional[int] = DEFAULT_BLOOM_TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
     """
     Execute `bloom-release` on the host for a ROS repository after maintainer approval.
@@ -1503,6 +1505,19 @@ def perform_run_bloom_release(
             'success': False,
             'status': 'REJECTED',
             'error': 'Mandatory parameter `reason` must not be empty.',
+        }
+
+    try:
+        effective_timeout = (
+            DEFAULT_BLOOM_TIMEOUT_SECONDS if timeout_seconds is None else int(timeout_seconds)
+        )
+    except (TypeError, ValueError):
+        effective_timeout = 0
+    if effective_timeout < 1:
+        return {
+            'success': False,
+            'status': 'REJECTED',
+            'error': 'Parameter `timeout_seconds` must be a positive integer.',
         }
 
     raw_repo = (repository or '').strip().strip('/')
@@ -1643,18 +1658,56 @@ def perform_run_bloom_release(
             cmd=cmd,
             env=bloom_env,
             non_interactive=non_interactive,
-            timeout=600,
+            timeout=effective_timeout,
         )
-    except subprocess.TimeoutExpired:
-        err = 'bloom-release timed out after 600 seconds.'
+    except subprocess.TimeoutExpired as exc:
+        def _decode_partial(val: Any) -> str:
+            if val is None:
+                return ''
+            if isinstance(val, bytes):
+                return val.decode('utf-8', errors='replace')
+            return str(val)
+
+        raw_partial = _decode_partial(getattr(exc, 'output', None))
+        if not raw_partial:
+            out_s = _decode_partial(getattr(exc, 'stdout', None))
+            err_s = _decode_partial(getattr(exc, 'stderr', None))
+            raw_partial = '\n'.join(part for part in (out_s, err_s) if part).strip()
+        cleaned_partial = redact_credentials(
+            re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', raw_partial)
+        ).strip()
+        redacted_tail = cleaned_partial[-16000:]
+        audit_tail = cleaned_partial[-4000:]
+
+        exc_timeout = getattr(exc, 'timeout', effective_timeout)
+        if exc_timeout is not None and exc_timeout < effective_timeout and 'idle timeout' in redacted_tail.lower():
+            err = f'bloom-release stalled with no output for {int(exc_timeout)} seconds (idle timeout).'
+        else:
+            err = f'bloom-release timed out after {effective_timeout} seconds.'
+
         timeline.log_action(
             action='bloom_release',
             target=target_label,
             reason=reason,
             status='FAILED',
-            details={'error': err},
+            details={
+                'error': err,
+                'timeout_seconds': effective_timeout,
+                'output_tail': audit_tail,
+            },
         )
-        return {'success': False, 'status': 'FAILED', 'error': err}
+        return {
+            'success': False,
+            'status': 'FAILED',
+            'target': target_label,
+            'repository': repo_name,
+            'rosdistro': cleaned_distro,
+            'track': cleaned_track,
+            'pretend': use_pretend,
+            'timeout_seconds': effective_timeout,
+            'error': err,
+            'output': redacted_tail,
+        }
     except Exception as e:
         err = redact_credentials(f'bloom-release execution failed: {e}')
         timeline.log_action(
@@ -3034,6 +3087,7 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
         reason: str = '',
         approval_ticket_id: Optional[str] = None,
         dry_run: bool = False,
+        timeout_seconds: int = DEFAULT_BLOOM_TIMEOUT_SECONDS,
     ) -> Dict[str, Any]:
         """
         Execute `bloom-release` on the host for a ROS repository after the release commit and tag
@@ -3052,6 +3106,7 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
             reason: MANDATORY explanation for running `bloom-release`.
             approval_ticket_id: Approval ticket ID approved by the maintainer.
             dry_run: Alias for `pretend=True`.
+            timeout_seconds: Maximum total seconds to allow `bloom-release` to run (default: 3600).
         """
         return perform_run_bloom_release(
             workspace=workspace,
@@ -3068,6 +3123,7 @@ def create_mcp_server(workspace: WorkspaceLayout, require_auth: bool = False) ->
             approval_ticket_id=approval_ticket_id,
             dry_run=dry_run,
             approval_mgr=approval_mgr,
+            timeout_seconds=timeout_seconds,
         )
 
     # 31. get_session_attach_info
